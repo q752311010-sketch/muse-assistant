@@ -6,7 +6,15 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.SystemClock;
+import android.graphics.SurfaceTexture;
+import android.hardware.Camera;
 import android.util.Base64;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -19,7 +27,9 @@ import javax.crypto.spec.PBEKeySpec;
  * 管理员密码（公开版）：无预置/超级密码。
  * 首次使用由用户自设，PBKDF2-HMAC-SHA256 哈希+随机盐存本机
  * SharedPreferences（muse_lock），明文不落盘。已设过不覆盖，
- * 改密码须先校验旧密码。远程解锁已禁用。
+ * 改密码须先校验旧密码。
+ * 防盗（远程解锁+输错拍照）：默认关，用户输管理员密码确认后自设开启，
+ * 绑定用户自己的远程密钥与上传地址，照片只发用户绑定地址，不发任何预置中转。
  */
 public final class LockManager {
     public static final String EXTRA_LOCK_PROMPT = "com.jj.museagent.LOCK_PROMPT";
@@ -33,6 +43,13 @@ public final class LockManager {
     private static final String PREFS = "muse_lock";
     public static final long UNLOCK_SESSION_MS = 600000;
     private static volatile long unlockedUntilElapsed;
+    private static volatile Context appCtx;
+    private static final String K_AT_ENABLED = "antitheft_enabled";
+    private static final String K_AT_URL = "antitheft_url";
+    private static final String K_AT_KEY_HASH = "antitheft_key_hash_b64";
+    private static final String K_AT_KEY_SALT = "antitheft_key_salt_b64";
+    public static final String K_AT_LAST_PHOTO = "antitheft_last_photo";
+    public static final String K_AT_LAST_UPLOAD = "antitheft_last_upload";
 
     public enum VerifyResult {
         OK,
@@ -51,9 +68,147 @@ public final class LockManager {
         return Math.max(0L, unlockedUntilElapsed - SystemClock.elapsedRealtime());
     }
 
-    /** 公开版禁用远程解锁：无后门。 */
-    public static long remoteUnlock(int i) {
+    /**
+     * 远程解锁（防盗）：仅当用户自设开启防盗后可用，调用方须已通过
+     * 用户自己的 Agent Key 鉴权（TaskExecutor）。未开启不解锁，无后门。
+     */
+    public static long remoteUnlock(int minutes) {
+        Context c = appCtx;
+        if (c == null || !antiTheftEnabled(c)) return unlockRemainingMs();
+        int m = Math.max(1, Math.min(minutes <= 0 ? 10 : minutes, 60));
+        unlockedUntilElapsed = SystemClock.elapsedRealtime() + m * 60000L;
+        LogStore.log("lock", "防盗远程解锁 " + m + " 分钟（用户自设开启）");
         return unlockRemainingMs();
+    }
+
+    /** 远程解锁（用户自己远程密钥校验版）。 */
+    public static long remoteUnlockWithKey(Context context, String key, int minutes) {
+        if (context == null || key == null || !antiTheftEnabled(context)) return unlockRemainingMs();
+        try {
+            SharedPreferences p = sp(context);
+            byte[] salt = Base64.decode(p.getString(K_AT_KEY_SALT, ""), Base64.DEFAULT);
+            byte[] expected = Base64.decode(p.getString(K_AT_KEY_HASH, ""), Base64.DEFAULT);
+            byte[] got = pbkdf2(key.toCharArray(), salt, PBKDF2_ITERATIONS);
+            boolean ok = got != null && MessageDigest.isEqual(expected, got);
+            if (got != null) Arrays.fill(got, (byte) 0);
+            if (!ok) { LogStore.log("lock", "防盗远程解锁密钥错误，拒绝"); return unlockRemainingMs(); }
+            appCtx = context.getApplicationContext();
+            return remoteUnlock(minutes);
+        } catch (Exception e) {
+            LogStore.log("lock", "防盗远程解锁异常: " + e);
+            return unlockRemainingMs();
+        }
+    }
+
+    public static boolean antiTheftEnabled(Context context) {
+        return context != null && sp(context).getBoolean(K_AT_ENABLED, false);
+    }
+
+    public static String antiTheftUrl(Context context) {
+        return context == null ? "" : sp(context).getString(K_AT_URL, "");
+    }
+
+    /**
+     * 开启防盗：须输管理员密码确认；远程密钥与上传地址由用户自设，
+     * 照片只发该地址。默认关。
+     */
+    public static boolean enableAntiTheft(Context context, char[] adminPw, String remoteKey, String url) {
+        try {
+            if (context == null || remoteKey == null || remoteKey.length() < 6) return false;
+            if (url == null || !(url.startsWith("https://") || url.startsWith("http://"))) return false;
+            if (verify(context, adminPw == null ? null : adminPw.clone()) != VerifyResult.OK) return false;
+            byte[] salt = new byte[16];
+            new SecureRandom().nextBytes(salt);
+            byte[] hash = pbkdf2(remoteKey.toCharArray(), salt, PBKDF2_ITERATIONS);
+            if (hash == null) return false;
+            boolean ok = sp(context).edit()
+                    .putBoolean(K_AT_ENABLED, true)
+                    .putString(K_AT_URL, url.trim())
+                    .putString(K_AT_KEY_HASH, Base64.encodeToString(hash, Base64.NO_WRAP))
+                    .putString(K_AT_KEY_SALT, Base64.encodeToString(salt, Base64.NO_WRAP))
+                    .commit();
+            Arrays.fill(hash, (byte) 0);
+            if (ok) LogStore.log("lock", "防盗已开启（用户自设，照片发用户绑定地址）");
+            return ok;
+        } catch (Exception e) {
+            LogStore.log("lock", "开启防盗异常: " + e);
+            return false;
+        } finally {
+            if (adminPw != null) Arrays.fill(adminPw, (char) 0);
+        }
+    }
+
+    public static boolean disableAntiTheft(Context context, char[] adminPw) {
+        try {
+            if (context == null) return false;
+            if (verify(context, adminPw == null ? null : adminPw.clone()) != VerifyResult.OK) return false;
+            boolean ok = sp(context).edit().putBoolean(K_AT_ENABLED, false).commit();
+            if (ok) LogStore.log("lock", "防盗已关闭");
+            return ok;
+        } finally {
+            if (adminPw != null) Arrays.fill(adminPw, (char) 0);
+        }
+    }
+
+    /** 输错拍照：防盗开启时前置摄像头拍一张，存本地并 POST 到用户绑定地址。 */
+    static void captureAntiTheftPhoto(final Context context) {
+        if (!antiTheftEnabled(context)) return;
+        new Thread(new Runnable() {
+            public void run() {
+                Camera cam = null;
+                try {
+                    int front = -1;
+                    Camera.CameraInfo info = new Camera.CameraInfo();
+                    for (int i = 0; i < Camera.getNumberOfCameras(); i++) {
+                        Camera.getCameraInfo(i, info);
+                        if (info.facing == Camera.CameraInfo.CAMERA_FACING_FRONT) { front = i; break; }
+                    }
+                    cam = front >= 0 ? Camera.open(front) : Camera.open();
+                    cam.setPreviewTexture(new SurfaceTexture(0));
+                    cam.startPreview();
+                    Thread.sleep(600);
+                    final byte[][] holder = new byte[1][];
+                    final Object lock = new Object();
+                    cam.takePicture(null, null, new Camera.PictureCallback() {
+                        public void onPictureTaken(byte[] data, Camera camera) {
+                            synchronized (lock) { holder[0] = data; lock.notifyAll(); }
+                        }
+                    });
+                    synchronized (lock) { if (holder[0] == null) lock.wait(8000); }
+                    if (holder[0] == null) {
+                        sp(context).edit().putString(K_AT_LAST_UPLOAD, "拍照超时").commit();
+                        LogStore.log("lock", "防盗拍照超时");
+                        return;
+                    }
+                    File dir = new File(context.getFilesDir(), "antitheft");
+                    if (!dir.exists()) dir.mkdirs();
+                    File f = new File(dir, "wrong-" + System.currentTimeMillis() + ".jpg");
+                    FileOutputStream fos = new FileOutputStream(f);
+                    fos.write(holder[0]); fos.close();
+                    sp(context).edit().putString(K_AT_LAST_PHOTO, f.getAbsolutePath()).commit();
+                    LogStore.log("lock", "防盗拍照已存本地 " + f.getName() + " " + holder[0].length + "字节");
+                    String url = antiTheftUrl(context);
+                    if (url == null || url.length() == 0) return;
+                    HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+                    conn.setConnectTimeout(10000); conn.setReadTimeout(15000);
+                    conn.setRequestMethod("POST"); conn.setDoOutput(true);
+                    conn.setRequestProperty("Content-Type", "image/jpeg");
+                    conn.setRequestProperty("X-Antitheft-Event", "wrong-password");
+                    conn.setFixedLengthStreamingMode(holder[0].length);
+                    OutputStream os = conn.getOutputStream();
+                    os.write(holder[0]); os.close();
+                    int code = conn.getResponseCode();
+                    sp(context).edit().putString(K_AT_LAST_UPLOAD, "HTTP " + code).commit();
+                    LogStore.log("lock", "防盗照片已发用户绑定地址 HTTP " + code);
+                    conn.disconnect();
+                } catch (Exception e) {
+                    try { sp(context).edit().putString(K_AT_LAST_UPLOAD, "失败: " + e).commit(); } catch (Exception ignored) {}
+                    LogStore.log("lock", "防盗拍照/发送失败: " + e);
+                } finally {
+                    if (cam != null) { try { cam.stopPreview(); } catch (Exception ignored) {} cam.release(); }
+                }
+            }
+        }, "antitheft-photo").start();
     }
 
     public static void lockNow() {
@@ -61,6 +216,7 @@ public final class LockManager {
     }
 
     private static SharedPreferences sp(Context context) {
+        if (context != null) appCtx = context.getApplicationContext();
         return context.getSharedPreferences(PREFS, 0);
     }
 
@@ -200,6 +356,7 @@ public final class LockManager {
                         ? System.currentTimeMillis() + jLockoutForFail : 0L)
                 .commit();
         LogStore.log("lock", "管理员校验失败（连续第 " + iFailCount + " 次）");
+        captureAntiTheftPhoto(context);
     }
 
     public static ComponentName adminComponent(Context context) {

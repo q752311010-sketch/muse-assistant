@@ -23,6 +23,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -591,6 +592,15 @@ public class NextHomeActivity extends Activity {
                     showTab(2);
                 }
             }), matchWrap());
+            boolean atOn = boolOld("LockManager", "antiTheftEnabled",
+                    new Class<?>[]{Context.class}, new Object[]{this});
+            lockCard.addView(text(atOn
+                    ? "防盗已开启：远程解锁+输错拍照（照片发你绑定的地址）"
+                    : "防盗未开启：远程解锁+输错拍照，默认关，自己开启绑自己地址", 13, MUTED, false));
+            lockCard.addView(plainButton(atOn ? "防盗设置（已开启，点此改/关）" : "开启防盗（远程解锁+输错拍照）",
+                    new View.OnClickListener() {
+                        public void onClick(View v) { showAntiTheftDialog(); }
+                    }), matchWrap());
         } else {
             boolean pwSet = Boolean.TRUE.equals(callOld("LockManager", "hasPassword",
                     new Class<?>[]{Context.class}, new Object[]{this}));
@@ -1378,6 +1388,17 @@ public class NextHomeActivity extends Activity {
         edit2.setSingleLine(true);
         edit2.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         box.addView(edit2);
+        final CheckBox atCheck = new CheckBox(this);
+        atCheck.setText("同时开启防盗（远程解锁+输错拍照，默认关）");
+        box.addView(atCheck);
+        final EditText atKey = new EditText(this);
+        atKey.setHint("防盗远程密钥（自己设，至少6位）");
+        atKey.setSingleLine(true);
+        box.addView(atKey);
+        final EditText atUrl = new EditText(this);
+        atUrl.setHint("照片发送地址（你自己的 https://…）");
+        atUrl.setSingleLine(true);
+        box.addView(atUrl);
         final TextView status = text("", 14, BAD, false);
         box.addView(status);
         final AlertDialog dialog = new AlertDialog.Builder(this).setTitle("自设管理员密码")
@@ -1402,9 +1423,17 @@ public class NextHomeActivity extends Activity {
                             status.setText("两次输入不一致");
                             return;
                         }
+                        final boolean wantAt = atCheck.isChecked();
+                        final String atK = atKey.getText().toString().trim();
+                        final String atU = atUrl.getText().toString().trim();
+                        if (wantAt && (atK.length() < 6 || !(atU.startsWith("https://") || atU.startsWith("http://")))) {
+                            status.setText("防盗：远程密钥至少6位，地址须 http(s):// 开头");
+                            return;
+                        }
                         ok.setEnabled(false);
                         status.setText("保存中…");
                         final char[] pw = a.toCharArray();
+                        final char[] pw2 = a.toCharArray();
                         edit1.setText("");
                         edit2.setText("");
                         new Thread(new Runnable() {
@@ -1416,8 +1445,17 @@ public class NextHomeActivity extends Activity {
                                     public void run() {
                                         if (isFinishing()) return;
                                         if (Boolean.TRUE.equals(result)) {
+                                            if (wantAt) {
+                                                new Thread(new Runnable() {
+                                                    public void run() {
+                                                        callOld("LockManager", "enableAntiTheft",
+                                                                new Class<?>[]{Context.class, char[].class, String.class, String.class},
+                                                                new Object[]{NextHomeActivity.this, pw2, atK, atU});
+                                                    }
+                                                }, "antitheft-enable").start();
+                                            }
                                             dialog.dismiss();
-                                            toast("管理员密码已设置，已解锁");
+                                            toast(wantAt ? "管理员密码已设置，防盗开启中" : "管理员密码已设置，已解锁");
                                             showTab(2);
                                         } else {
                                             ok.setEnabled(true);
@@ -1427,6 +1465,97 @@ public class NextHomeActivity extends Activity {
                                 });
                             }
                         }, "lock-set").start();
+                    }
+                });
+            }
+        });
+        dialog.show();
+    }
+
+    /** 防盗设置：开启/关闭都须输管理员密码确认，绑用户自己密钥与地址。 */
+    private void showAntiTheftDialog() {
+        if (passwordDialogShowing || isFinishing()) return;
+        passwordDialogShowing = true;
+        boolean atOn = boolOld("LockManager", "antiTheftEnabled",
+                new Class<?>[]{Context.class}, new Object[]{this});
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(8), dp(20), 0);
+        box.addView(text("防盗防丢：输错管理员密码自动前置拍照，照片只发你绑定的地址；"
+                + "远程解锁须你自己的远程密钥/Agent Key。默认关。", 14, MUTED, false));
+        final EditText pwEdit = new EditText(this);
+        pwEdit.setHint("管理员密码（确认）");
+        pwEdit.setSingleLine(true);
+        pwEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        box.addView(pwEdit);
+        final EditText keyEdit = new EditText(this);
+        keyEdit.setHint("远程密钥（自己设，至少6位）");
+        keyEdit.setSingleLine(true);
+        box.addView(keyEdit);
+        final EditText urlEdit = new EditText(this);
+        urlEdit.setHint("照片发送地址（你自己的 https://…）");
+        urlEdit.setSingleLine(true);
+        Object curUrl = callOld("LockManager", "antiTheftUrl",
+                new Class<?>[]{Context.class}, new Object[]{this});
+        if (curUrl != null) urlEdit.setText(String.valueOf(curUrl));
+        box.addView(urlEdit);
+        final TextView status = text("", 14, BAD, false);
+        box.addView(status);
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(atOn ? "防盗设置（已开启）" : "开启防盗")
+                .setView(box)
+                .setPositiveButton(atOn ? "保存防盗设置" : "开启防盗", null)
+                .setNeutralButton(atOn ? "关闭防盗" : null, null)
+                .setNegativeButton("取消", null)
+                .setOnDismissListener(new DialogInterface.OnDismissListener() {
+                    public void onDismiss(DialogInterface d) { passwordDialogShowing = false; }
+                }).create();
+        dialog.setOnShowListener(new DialogInterface.OnShowListener() {
+            public void onShow(DialogInterface d) {
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(new View.OnClickListener() {
+                    public void onClick(View v) {
+                        final String k = keyEdit.getText().toString().trim();
+                        final String u = urlEdit.getText().toString().trim();
+                        if (k.length() < 6 || !(u.startsWith("https://") || u.startsWith("http://"))) {
+                            status.setText("远程密钥至少6位，地址须 http(s):// 开头");
+                            return;
+                        }
+                        final char[] pw = pwEdit.getText().toString().toCharArray();
+                        status.setText("校验中…");
+                        new Thread(new Runnable() {
+                            public void run() {
+                                final Object r = callOld("LockManager", "enableAntiTheft",
+                                        new Class<?>[]{Context.class, char[].class, String.class, String.class},
+                                        new Object[]{NextHomeActivity.this, pw, k, u});
+                                handler.post(new Runnable() {
+                                    public void run() {
+                                        if (Boolean.TRUE.equals(r)) {
+                                            dialog.dismiss(); toast("防盗已开启"); showTab(2);
+                                        } else status.setText("开启失败：管理员密码不对或参数有误");
+                                    }
+                                });
+                            }
+                        }, "antitheft-enable").start();
+                    }
+                });
+                Button neutral = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
+                if (neutral != null) neutral.setOnClickListener(new View.OnClickListener() {
+                    public void onClick(View v) {
+                        final char[] pw = pwEdit.getText().toString().toCharArray();
+                        new Thread(new Runnable() {
+                            public void run() {
+                                final Object r = callOld("LockManager", "disableAntiTheft",
+                                        new Class<?>[]{Context.class, char[].class},
+                                        new Object[]{NextHomeActivity.this, pw});
+                                handler.post(new Runnable() {
+                                    public void run() {
+                                        if (Boolean.TRUE.equals(r)) {
+                                            dialog.dismiss(); toast("防盗已关闭"); showTab(2);
+                                        } else status.setText("关闭失败：管理员密码不对");
+                                    }
+                                });
+                            }
+                        }, "antitheft-disable").start();
                     }
                 });
             }
