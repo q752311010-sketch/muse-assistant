@@ -1,0 +1,20 @@
+// Repositories are served from a local Maven repo (tools/local-maven,
+// populated by tools/fetch-maven.py) because Java/Gradle in the build
+// sandbox cannot open TCP connections; python/curl fetch upstream from
+// google() / mavenCentral() / maven.cefrium.com / gradlePluginPortal().
+// On a normal machine, replace the local repo below with:
+//   google(); mavenCentral(); gradlePluginPortal();
+//   maven { url 'https://maven.cefrium.com' }
+pluginManagement {
+    repositories {
+        maven { url = uri('tools/local-maven') }
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        maven { url = uri('tools/local-maven') }
+    }
+}
+rootProject.name = 'muse-browser-engine'
+include ':app'

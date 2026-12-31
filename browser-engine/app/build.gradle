@@ -1,0 +1,88 @@
+// One-shot Gradle project for route A: build the Cefrium (full Chromium)
+// engine merged with the assistant's Manifest/resources, then inject the
+// assistant's original classes.dex/classes2.dex + libtsbridge.so into the
+// resulting APK and re-sign with the assistant signing key.
+// See ../docs and ~/workspace/apps/cefrium-eval/REPORT.md.
+plugins {
+    id 'com.android.application' version '9.4.1'
+    id 'com.cefrium' version '0.23.0'
+}
+
+android {
+    // namespace drives the app R class package: the assistant's original
+    // classes.dex references com.jj.museagent.R with hardcoded IDs.
+    namespace 'com.jj.museagent'
+    compileSdk 37
+    buildToolsVersion '37.0.0'
+
+    defaultConfig {
+        applicationId 'com.jj.museagen2'
+        minSdk 28
+        targetSdk 34
+        versionCode 39
+        versionName '0.6.5'
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    buildTypes {
+        release {
+            // No R8 shrink/obfuscation: LGPL + Chromium class names must stay,
+            // and the assistant dex is injected afterwards anyway.
+            minifyEnabled false
+            shrinkResources false
+            debuggable false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    packaging {
+        jniLibs {
+            // extractNativeLibs=true (assistant + libcef.so extraction install)
+            useLegacyPackaging true
+        }
+    }
+
+    // Pin the assistant's 5 original resource IDs (also in res/values/public.xml)
+    // so the injected classes.dex R references / accessibility / device-admin
+    // configs keep working after the resource merge.
+    lint {
+        checkReleaseBuilds false
+    }
+
+    aaptOptions {
+        additionalParameters '--stable-ids', file('stable-ids.txt').absolutePath
+    }
+}
+
+dependencies {
+    implementation 'com.cefrium:cefrium-sdk-core:0.23.0'
+    implementation 'com.cefrium:cefrium-native-codecs-arm64-v8a:0.23.0'
+}
+
+// Sandbox Java cannot open loopback TCP, so Gradle Worker Daemons (forked
+// javac) never connect back. The only Java sources are the Cefrium-generated
+// R classes (plain int constants), so compile them with a plain javac process
+// instead of the Worker API.
+tasks.withType(JavaCompile).configureEach {
+    actions.clear()
+    doLast {
+        def dest = destinationDirectory.get().asFile
+        dest.mkdirs()
+        def srcs = source.files.findAll { it.name.endsWith('.java') }
+        println "manual javac: " + srcs.size() + " sources -> " + dest
+        if (!srcs.empty) {
+            def javac = System.getProperty('java.home') + '/bin/javac'
+            def cmd = [javac, '-source', '17', '-target', '17', '-d', dest.absolutePath] +
+                      srcs.collect { it.absolutePath }
+            def proc = new ProcessBuilder(cmd).redirectErrorStream(true).start()
+            proc.inputStream.eachLine { println it }
+            if (proc.waitFor() != 0) throw new GradleException('manual javac failed')
+        }
+    }
+}

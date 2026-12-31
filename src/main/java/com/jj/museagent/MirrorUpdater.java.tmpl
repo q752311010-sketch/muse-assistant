@@ -1,0 +1,405 @@
+package __PKG__;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.Application;
+import android.app.ProgressDialog;
+import android.content.ContentProvider;
+import android.content.ContentValues;
+import android.content.Context;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.database.Cursor;
+import android.database.MatrixCursor;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.ParcelFileDescriptor;
+import android.provider.Settings;
+import android.util.Log;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * GitHub 镜像池自动更新（classes2.dex 注入，manifest application android:name 指向本类）。
+ * 检查顺序：jsDelivr -> 镜像池测速排序逐个 -> 直连 raw.githubusercontent.com。
+ * updates.json 格式（任一即可）：
+ *   {"muse-agent":{"versionCode":39,"versionName":"0.6.5","url":"https://github.com/.../x.apk","sha256":"...","notes":"..."}}
+ *   键也可用包名 com.jj.museagen2 / com.jj.musecontro2，或 muse-control；也可顶层直接放字段。
+ */
+public class MirrorUpdater extends Application {
+    static final String TAG = "MirrorUpdater";
+    static final String UPDATES_RAW = "https://raw.githubusercontent.com/q752311010-sketch/dianyingjuhe/master/public/updates.json";
+    static final String UPDATES_CDN = "https://cdn.jsdelivr.net/gh/q752311010-sketch/dianyingjuhe@master/public/updates.json";
+    static final String MIRRORS_CDN = "https://cdn.jsdelivr.net/gh/q752311010-sketch/dianyingjuhe@master/public/mirrors.json";
+    static final String MIRRORS_RAW = "https://raw.githubusercontent.com/q752311010-sketch/dianyingjuhe/master/public/mirrors.json";
+    static final String[] SEED = {
+        "gh-proxy.com","gh-proxy.org","api.gitproxy.dev","gh.ddlc.top","gh.idayer.com",
+        "ghproxy.felicity.land","gh.monlor.com","fastgit.cc","tvv.tw","xsadwsd.kdns.fr",
+        "github.ednovas.xyz","gh.acmsz.top","github.tbap.top","cdn.gh-proxy.com","gh.dpik.top",
+        "gh.chjina.com","ghp.keleyaa.com","gh.catmak.name","github.boki.moe","githubproxy.cc"
+    };
+    static final long CHECK_INTERVAL = 24L * 3600 * 1000;
+
+    final Handler main = new Handler(Looper.getMainLooper());
+    volatile List<String> pool = new ArrayList<String>();
+    volatile boolean started = false;
+    volatile boolean dialogShown = false;
+    Activity current;
+
+    @Override public void onCreate() {
+        super.onCreate();
+        // 0.6.5：新功能初始化（com.jj.museagent.next.Next）。反射调用，
+        // Next 类缺失/异常都不拖垮原服务与镜像更新。原模板 mirror-update/ 未动，
+        // 本文件是工程内副本（build/next-build.py 用此份）。
+        try {
+            Class.forName("com.jj.museagent.next.Next")
+                .getMethod("init", android.content.Context.class)
+                .invoke(null, this);
+        } catch (Throwable e) { Log.i(TAG, "Next.init skipped: " + e); }
+        for (String s : SEED) pool.add(s);
+        registerActivityLifecycleCallbacks(new ActivityLifecycleCallbacks() {
+            public void onActivityCreated(Activity a, Bundle b) {}
+            public void onActivityStarted(Activity a) {}
+            public void onActivityResumed(Activity a) { current = a; maybeCheck(a); }
+            public void onActivityPaused(Activity a) { if (current == a) current = null; }
+            public void onActivityStopped(Activity a) {}
+            public void onActivitySaveInstanceState(Activity a, Bundle b) {}
+            public void onActivityDestroyed(Activity a) {}
+        });
+    }
+
+    void maybeCheck(final Activity act) {
+        if (started || dialogShown) return;
+        SharedPreferences sp = getSharedPreferences("mirror_update", MODE_PRIVATE);
+        long last = sp.getLong("last_check", 0);
+        // 已下载待安装（上次因未授权安装被拦）优先提示
+        String pending = sp.getString("pending_apk", null);
+        if (pending != null && new File(pending).isFile() && canInstall()) {
+            started = true;
+            promptInstall(act, new File(pending), sp.getString("pending_ver", ""));
+            return;
+        }
+        if (System.currentTimeMillis() - last < CHECK_INTERVAL) return;
+        started = true;
+        sp.edit().putLong("last_check", System.currentTimeMillis()).apply();
+        new Thread(new Runnable() { public void run() { check(act); } }, "mirror-update").start();
+    }
+
+    void check(final Activity act) {
+        try {
+            refreshPool();
+            String body = fetchText(UPDATES_CDN);
+            if (body == null) {
+                for (String m : new ArrayList<String>(pool)) {
+                    body = fetchText("https://" + m + "/" + UPDATES_RAW);
+                    if (body != null) { Log.i(TAG, "updates via mirror " + m); break; }
+                }
+            }
+            if (body == null) body = fetchText(UPDATES_RAW);
+            if (body == null) { Log.i(TAG, "updates fetch failed all routes"); return; }
+            JSONObject root = new JSONObject(body);
+            JSONObject info = pick(root);
+            if (info == null) { Log.i(TAG, "no entry for " + getPackageName()); return; }
+            final int vc = info.optInt("versionCode", 0);
+            final String vn = info.optString("versionName", "");
+            final String url = info.optString("url", info.optString("downloadUrl", ""));
+            final String sha = info.optString("sha256", "").trim().toLowerCase(Locale.US);
+            final String notes = info.optString("notes", info.optString("changelog", ""));
+            int cur = currentVersionCode();
+            Log.i(TAG, "cur=" + cur + " remote=" + vc + " " + vn);
+            if (vc <= cur || url.length() == 0) return;
+            main.post(new Runnable() { public void run() {
+                Activity a = current != null ? current : act;
+                if (a == null || a.isFinishing() || dialogShown) return;
+                dialogShown = true;
+                String msg = "新版本 " + vn + "（versionCode " + vc + "）"
+                    + (notes.length() > 0 ? "\n\n" + notes : "")
+                    + "\n\n经 GitHub 镜像池下载，校验后调系统安装器。";
+                new AlertDialog.Builder(a)
+                    .setTitle("发现更新")
+                    .setMessage(msg)
+                    .setPositiveButton("更新", new DialogInterface.OnClickListener() {
+                        public void onClick(DialogInterface d, int w) { download(a, url, sha, vn); }
+                    })
+                    .setNegativeButton("以后再说", null)
+                    .show();
+            }});
+        } catch (Exception e) { Log.i(TAG, "check err " + e); }
+    }
+
+    JSONObject pick(JSONObject root) {
+        String pkg = getPackageName();
+        String[] keys = pkg.contains("museagen")
+            ? new String[]{"muse-agent", pkg, "agent", "museagen2"}
+            : new String[]{"muse-control", pkg, "control", "musecontro2"};
+        for (String k : keys) {
+            JSONObject o = root.optJSONObject(k);
+            if (o != null) return o;
+        }
+        JSONArray arr = root.optJSONArray("apps");
+        if (arr != null) for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o != null) for (String k : keys)
+                if (k.equals(o.optString("id")) || k.equals(o.optString("package"))) return o;
+        }
+        if (root.has("versionCode") && root.has("url")) return root;
+        return null;
+    }
+
+    int currentVersionCode() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return (int) (Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode);
+        } catch (Exception e) { return 0; }
+    }
+
+    // ---- 镜像池：远程清单补充 + 并行测速排序（参考 gh-accel ProxyEngine） ----
+    void refreshPool() {
+        try {
+            LinkedHashSet<String> cand = new LinkedHashSet<String>(pool);
+            String body = fetchText(MIRRORS_CDN);
+            if (body == null) body = fetchText(MIRRORS_RAW);
+            if (body != null) {
+                for (String m : body.split("[^a-zA-Z0-9.\\-]")) {
+                    if (m.contains(".") && m.length() > 4 && !m.endsWith(".json")
+                        && !m.contains("jsdelivr") && !m.contains("github.com")
+                        && !m.contains("githubusercontent")) cand.add(m);
+                }
+            }
+            final Map<String, Long> score = new ConcurrentHashMap<String, Long>();
+            final CountDownLatch latch = new CountDownLatch(cand.size());
+            for (final String m : cand) {
+                new Thread(new Runnable() { public void run() {
+                    long t0 = System.currentTimeMillis();
+                    try {
+                        HttpURLConnection c = open("https://" + m + "/" + UPDATES_RAW, 5000);
+                        c.setRequestMethod("HEAD");
+                        c.setInstanceFollowRedirects(false);
+                        int code = c.getResponseCode();
+                        if (code >= 200 && code < 400) score.put(m, System.currentTimeMillis() - t0);
+                        c.disconnect();
+                    } catch (Exception e) {}
+                    latch.countDown();
+                }}).start();
+            }
+            latch.await(12, TimeUnit.SECONDS);
+            if (!score.isEmpty()) {
+                List<String> sorted = new ArrayList<String>(score.keySet());
+                Collections.sort(sorted, new Comparator<String>() {
+                    public int compare(String a, String b) { return Long.compare(score.get(a), score.get(b)); }
+                });
+                pool = sorted;
+                Log.i(TAG, "pool " + sorted.size() + " alive fastest=" + sorted.get(0) + " " + score.get(sorted.get(0)) + "ms");
+            }
+        } catch (Exception e) { Log.i(TAG, "refreshPool err " + e); }
+    }
+
+    HttpURLConnection open(String url, int timeout) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(timeout);
+        c.setReadTimeout(Math.max(timeout, 30000));
+        c.setRequestProperty("User-Agent", "Mozilla/5.0 MirrorUpdater");
+        return c;
+    }
+
+    String fetchText(String url) {
+        try {
+            HttpURLConnection c = open(url, 8000);
+            int code = c.getResponseCode();
+            if (code < 200 || code >= 300) { c.disconnect(); return null; }
+            InputStream in = c.getInputStream();
+            ByteArrayOutputStream b = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192]; int n;
+            while ((n = in.read(buf)) > 0) { b.write(buf, 0, n); if (b.size() > 1024 * 1024) break; }
+            in.close(); c.disconnect();
+            return new String(b.toByteArray(), "UTF-8");
+        } catch (Exception e) { return null; }
+    }
+
+    // ---- 下载 + 校验 + 安装 ----
+    void download(final Activity act, final String url, final String sha, final String vn) {
+        final ProgressDialog pd = new ProgressDialog(act);
+        pd.setTitle("下载更新 " + vn);
+        pd.setMessage("经镜像池下载中…");
+        pd.setCancelable(false);
+        pd.show();
+        new Thread(new Runnable() { public void run() {
+            File out = new File(getExternalFilesDir(null), "update-" + vn + ".apk");
+            List<String> routes = new ArrayList<String>();
+            if (url.contains("github.com") || url.contains("githubusercontent.com")) {
+                for (String m : new ArrayList<String>(pool)) routes.add("https://" + m + "/" + url);
+            }
+            routes.add(url);
+            String err = null;
+            for (String r : routes) {
+                try {
+                    downloadTo(r, out, pd);
+                    if (sha.length() == 64) {
+                        String got = sha256(out);
+                        if (!sha.equals(got)) { err = "sha256 不匹配"; out.delete(); continue; }
+                    }
+                    err = null; break;
+                } catch (Exception e) { err = String.valueOf(e); Log.i(TAG, "dl fail " + r + " " + e); }
+            }
+            final String ferr = err;
+            main.post(new Runnable() { public void run() {
+                try { pd.dismiss(); } catch (Exception e) {}
+                if (ferr != null) {
+                    Toast.makeText(act, "下载失败：" + ferr, Toast.LENGTH_LONG).show();
+                    return;
+                }
+                getSharedPreferences("mirror_update", MODE_PRIVATE).edit()
+                    .putString("pending_apk", out.getAbsolutePath())
+                    .putString("pending_ver", vn).apply();
+                promptInstall(act, out, vn);
+            }});
+        }}, "mirror-download").start();
+    }
+
+    void downloadTo(String url, File out, final ProgressDialog pd) throws Exception {
+        HttpURLConnection c = open(url, 10000);
+        c.setReadTimeout(60000);
+        int code = c.getResponseCode();
+        if (code < 200 || code >= 300) { c.disconnect(); throw new Exception("HTTP " + code); }
+        final long total = c.getContentLength();
+        InputStream in = c.getInputStream();
+        FileOutputStream fos = new FileOutputStream(out);
+        byte[] buf = new byte[16384]; int n; long done = 0; long lastUi = 0;
+        while ((n = in.read(buf)) > 0) {
+            fos.write(buf, 0, n); done += n;
+            if (System.currentTimeMillis() - lastUi > 500) {
+                lastUi = System.currentTimeMillis();
+                final long d = done;
+                main.post(new Runnable() { public void run() {
+                    pd.setMessage(total > 0
+                        ? "已下载 " + (d / 1024) + " / " + (total / 1024) + " KB"
+                        : "已下载 " + (d / 1024) + " KB");
+                }});
+            }
+        }
+        fos.close(); in.close(); c.disconnect();
+        if (out.length() == 0) throw new Exception("empty file");
+    }
+
+    String sha256(File f) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        InputStream in = new FileInputStream(f);
+        byte[] buf = new byte[16384]; int n;
+        while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+        in.close();
+        StringBuilder sb = new StringBuilder();
+        for (byte b : md.digest()) sb.append(String.format("%02x", b & 0xff));
+        return sb.toString();
+    }
+
+    boolean canInstall() {
+        if (Build.VERSION.SDK_INT < 26) return true;
+        try { return getPackageManager().canRequestPackageInstalls(); }
+        catch (Exception e) { return false; }
+    }
+
+    void promptInstall(final Activity act, final File apk, String vn) {
+        if (!canInstall()) {
+            new AlertDialog.Builder(act)
+                .setTitle("需要安装权限")
+                .setMessage("更新包已下载校验完成。请允许本应用安装未知应用，返回后会自动提示安装。")
+                .setPositiveButton("去授权", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        try {
+                            Intent i = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:" + getPackageName()));
+                            act.startActivity(i);
+                        } catch (Exception e) { Toast.makeText(act, "" + e, Toast.LENGTH_LONG).show(); }
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+            return;
+        }
+        install(act, apk);
+    }
+
+    void install(Activity act, File apk) {
+        try {
+            Uri uri;
+            String pkg = getPackageName();
+            if (pkg.contains("museagen")) {
+                // 助手原有 ApkProvider（authority 已改名 apkprovide2）
+                uri = providerUri("com.jj.museagent.apkprovide2", apk);
+            } else {
+                uri = providerUri(pkg + ".apkprovider", apk);
+            }
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri, "application/vnd.android.package-archive");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            act.startActivity(i);
+        } catch (Exception e) {
+            Toast.makeText(act, "调安装器失败：" + e, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    static Uri providerUri(String authority, File f) throws Exception {
+        Uri.Builder b = new Uri.Builder().scheme("content").authority(authority).appendPath("apk");
+        for (String s : f.getCanonicalFile().getAbsolutePath().split("/"))
+            if (s.length() > 0) b.appendPath(s);
+        return b.build();
+    }
+
+    /** 控制端无原 Provider，由 manifest 声明本类（助手不声明，不生效）。 */
+    public static class Provider extends ContentProvider {
+        File fileFor(Uri uri) {
+            try {
+                String p = uri.getPath();
+                if (p == null || !p.startsWith("/apk/")) return null;
+                File f = new File(p.substring("/apk".length())).getCanonicalFile();
+                if (!f.getName().toLowerCase(Locale.US).endsWith(".apk") || !f.isFile()) return null;
+                return f;
+            } catch (Exception e) { return null; }
+        }
+        public boolean onCreate() { return true; }
+        public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
+            File f = fileFor(uri);
+            if (f == null) throw new FileNotFoundException(String.valueOf(uri));
+            return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);
+        }
+        public Cursor query(Uri uri, String[] proj, String sel, String[] args, String sort) {
+            MatrixCursor c = new MatrixCursor(new String[]{"_display_name", "_size"});
+            File f = fileFor(uri);
+            if (f != null) c.addRow(new Object[]{f.getName(), f.length()});
+            return c;
+        }
+        public String getType(Uri uri) {
+            return fileFor(uri) != null ? "application/vnd.android.package-archive" : null;
+        }
+        public Uri insert(Uri uri, ContentValues v) { return null; }
+        public int delete(Uri uri, String s, String[] a) { return 0; }
+        public int update(Uri uri, ContentValues v, String s, String[] a) { return 0; }
+    }
+}

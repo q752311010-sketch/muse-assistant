@@ -1,0 +1,2111 @@
+package com.jj.museagent.next;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import com.jj.museagent.AgentNotificationListener;
+import com.jj.museagent.AgentService;
+import com.jj.museagent.Prefs;
+import com.jj.museagent.PluginManager;
+import com.jj.museagent.TailnetBridge;
+import com.jj.museagent.VirtualDisplayManager;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStreamReader;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * Muse 助手唯一界面（0.6.6 简洁版）：底栏 首页 / 活动 / 设置，一套页面。
+ * 首页只放状态 + 常用开关；部署/权限免密在设置页；连接/令牌/脚本/插件/日志
+ * 在设置页点「管理员密码」直接输密码解锁（无隐藏手势），锁定回免密，
+ * 解锁会话 10 分钟失效（LockManager 原机制）。原 MainActivity 只作跳转壳，
+ * 不再有原版界面入口。旧类多走反射调用，功能与原版一致。
+ */
+public class NextHomeActivity extends Activity {
+
+    // ---- 脚本保存策略契约（与 NextFeatures 对齐，见 docs/next-contracts.md）----
+    // SharedPreferences "next_features" 键 "script_policy"：
+    // approve=保存需批准（默认）/ free=直接保存 / deny=拒绝保存
+    static final String POLICY_PREFS = "next_features";
+    static final String POLICY_KEY = "script_policy";
+    static final String POLICY_ASK = "approve"; // 每次询问（需批准，默认）
+    static final String POLICY_AUTO = "free";   // 自动保存（直接保存）
+    static final String POLICY_DENY = "deny";   // 禁止保存（拒绝保存）
+
+    private static final int BG = 0xFFF4F6F8;
+    private static final int CARD = 0xFFFFFFFF;
+    private static final int INK = 0xFF1A1D21;
+    private static final int MUTED = 0xFF6B7280;
+    private static final int ACCENT = 0xFF2563EB;
+    private static final int OK = 0xFF16A34A;
+    private static final int WARN = 0xFFD97706;
+    private static final int BAD = 0xFFDC2626;
+    private static final int LINE = 0xFFE5E7EB;
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private FrameLayout content;
+    private Button[] tabBtns;
+    private int tab = 0; // 0 首页 1 活动 2 设置
+    private boolean resumed;
+    private boolean suppressSwitch;
+    private boolean keyShown;
+    private boolean autoGrantTried;
+    // 设置页折叠分区展开状态（默认只展开部署与权限，页面保持短）
+    private final java.util.HashSet<String> expanded = new java.util.HashSet<String>();
+    { expanded.add("deploy"); }
+    // 一键部署状态（与原 MainActivity 同流程）
+    private boolean deployActive;
+    private int deployStep;
+    private boolean expectingReturn;
+    private boolean deployWaitingShizuku;
+    private boolean deployDecisionShowing;
+    private final boolean[] deploySkipped = new boolean[13];
+
+    // 首页控件（刷新时回填）
+    private TextView statusLine;
+    private LinearLayout statusRows;
+    private Switch remoteSwitch;
+    private Switch publicSwitch;
+    private Button tierBtn;
+    private Button[] policyBtns;
+
+    private final Runnable ticker = new Runnable() {
+        public void run() {
+            if (!resumed) return;
+            if (tab == 0) refreshHome();
+            handler.postDelayed(this, 3000);
+        }
+    };
+
+    @Override protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        setTitle("Muse 助手");
+        initOriginal();
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG);
+
+        // 顶栏
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.VERTICAL);
+        top.setPadding(dp(16), dp(14), dp(16), dp(10));
+        top.setBackgroundColor(CARD);
+        TextView title = text("Muse 助手", 22, INK, true);
+        top.addView(title);
+        statusLine = text("读取状态中…", 13, MUTED, false);
+        top.addView(statusLine);
+        root.addView(top, matchWrap());
+
+        content = new FrameLayout(this);
+        root.addView(content, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // 底栏三 tab
+        LinearLayout tabs = new LinearLayout(this);
+        tabs.setOrientation(LinearLayout.HORIZONTAL);
+        tabs.setBackgroundColor(CARD);
+        tabs.setPadding(dp(8), dp(6), dp(8), dp(10));
+        String[] names = {"首页", "活动", "设置"};
+        tabBtns = new Button[3];
+        for (int i = 0; i < 3; i++) {
+            final int idx = i;
+            Button b = new Button(this);
+            b.setText(names[i]);
+            b.setTextSize(16);
+            b.setAllCaps(false);
+            b.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { showTab(idx); }
+            });
+            tabBtns[i] = b;
+            tabs.addView(b, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        root.addView(tabs, matchWrap());
+        setContentView(root);
+        boolean lockPrompt = getIntent() != null
+                && getIntent().getBooleanExtra("com.jj.museagent.LOCK_PROMPT", false);
+        if (lockPrompt) getIntent().removeExtra("com.jj.museagent.LOCK_PROMPT");
+        showTab(lockPrompt ? 2 : 0);
+        if (lockPrompt && !isUnlocked()) {
+            handler.postDelayed(new Runnable() {
+                public void run() { showPasswordDialog(); }
+            }, 300);
+        }
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent != null && intent.getBooleanExtra("com.jj.museagent.LOCK_PROMPT", false)) {
+            intent.removeExtra("com.jj.museagent.LOCK_PROMPT");
+            showTab(2);
+            if (!isUnlocked()) showPasswordDialog();
+        }
+    }
+
+    /** 原 MainActivity.onCreateInner 的初始化，迁到唯一界面（功能不变）。 */
+    private void initOriginal() {
+        callOld("LogStore", "init", new Class<?>[]{Context.class}, new Object[]{this});
+        callOld("ShizukuShell", "init", new Class<?>[]{Context.class}, new Object[]{this});
+        callOld("Prefs", "agentKey", new Class<?>[]{Context.class}, new Object[]{this});
+        if (!Prefs.sp(this).contains("public_enabled")) {
+            Prefs.setPublicEnabled(this, true);
+            logOld("lock", "公网接入默认开启（首次设置）");
+        }
+        if (Prefs.serviceEnabled(this)) AgentService.start(this);
+        handler.postDelayed(new Runnable() {
+            public void run() {
+                // 已授权系统级时自动获取小权限（原版行为）
+                if (boolOld("ShizukuShell", "isAuthorized") && !autoGrantTried) {
+                    autoGrantTried = true;
+                    new Thread(new Runnable() {
+                        public void run() {
+                            callOld("Perms", "autoGrantSmall",
+                                    new Class<?>[]{Context.class},
+                                    new Object[]{NextHomeActivity.this});
+                        }
+                    }, "autogrant").start();
+                } else if ("NOT_AUTHORIZED".equals(String.valueOf(
+                        callOld("ShizukuShell", "state",
+                                new Class<?>[]{Context.class}, new Object[]{NextHomeActivity.this})))) {
+                    logOld("shizuku", "打开界面自动申请系统级授权: " + requestPrivPermission());
+                }
+            }
+        }, 800);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true;
+        // 一键部署：从设置页返回后推进（原 MainActivity.onResumeInner 同逻辑）
+        if (deployActive && deployWaitingShizuku && boolOld("ShizukuShell", "isAuthorized")) {
+            maybeAdvanceShizuku(false);
+        } else if (deployActive && expectingReturn) {
+            expectingReturn = false;
+            final int i = deployStep;
+            boolean ok = permGranted(i) || permNotApplicable(i);
+            logOld("deploy", "步骤 " + (i + 1) + "/13 " + stepName(i) + " 返回，当前状态: "
+                    + (ok ? "已开启" : "未开启（不自动跳过，等明确选择）"));
+            if (ok) {
+                deployStep = i + 1;
+                handler.postDelayed(new Runnable() {
+                    public void run() { advanceDeploy(); }
+                }, 400);
+            } else if (i == 1 && "NOT_AUTHORIZED".equals(String.valueOf(callOld(
+                    "ShizukuShell", "state", new Class<?>[]{Context.class}, new Object[]{this})))) {
+                logOld("deploy", "服务已运行，触发授权: " + requestPrivPermission());
+                deployWaitingShizuku = true;
+                handler.postDelayed(new Runnable() {
+                    public void run() { if (deployWaitingShizuku) maybeAdvanceShizuku(true); }
+                }, 60000);
+            } else {
+                deployStep = i;
+                handler.postDelayed(new Runnable() {
+                    public void run() { showDeployDecision(i, "从设置页返回后仍未开启。"); }
+                }, 400);
+            }
+            return;
+        }
+        showTab(tab);
+        handler.removeCallbacks(ticker);
+        handler.postDelayed(ticker, 3000);
+    }
+
+    @Override public void onRequestPermissionsResult(int req, String[] perms, int[] res) {
+        super.onRequestPermissionsResult(req, perms, res);
+        if (deployActive && req == deployStep + 100) {
+            final int i = deployStep;
+            boolean ok = permGranted(i) || permNotApplicable(i);
+            logOld("deploy", "步骤 " + (i + 1) + "/13 " + stepName(i) + " 运行时权限结果，当前状态: "
+                    + (ok ? "已开启" : "未开启（不自动跳过，等明确选择）"));
+            if (ok) {
+                deployStep = i + 1;
+                handler.postDelayed(new Runnable() {
+                    public void run() { advanceDeploy(); }
+                }, 300);
+            } else {
+                handler.postDelayed(new Runnable() {
+                    public void run() { showDeployDecision(i, "运行时权限未授予（可能被拒绝）。"); }
+                }, 300);
+            }
+        }
+    }
+
+    @Override protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != 7101 || res != RESULT_OK || data == null || data.getData() == null) return;
+        final Uri uri = data.getData();
+        new Thread(new Runnable() {
+            public void run() {
+                String msg;
+                java.io.File file = new java.io.File(getCacheDir(),
+                        "plugin-pick-" + System.currentTimeMillis() + ".zip");
+                try {
+                    java.io.InputStream in = getContentResolver().openInputStream(uri);
+                    if (in == null) throw new IllegalStateException("读不到所选文件");
+                    java.io.FileOutputStream out = new java.io.FileOutputStream(file);
+                    byte[] buf = new byte[16384];
+                    long total = 0;
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        total += n;
+                        if (total > 33554432) throw new IllegalStateException("插件包超过 32MB 上限，已中止");
+                        out.write(buf, 0, n);
+                    }
+                    out.close();
+                    in.close();
+                    if (total == 0) throw new IllegalStateException("所选文件为空");
+                    msg = String.valueOf(callOld("PluginManager", "install",
+                            new Class<?>[]{Context.class, JSONObject.class},
+                            new Object[]{NextHomeActivity.this,
+                                    new JSONObject().put("path", file.getAbsolutePath())}));
+                } catch (Exception e) {
+                    msg = "本地插件安装失败: " + e.getMessage();
+                } finally {
+                    file.delete();
+                }
+                final String m = msg;
+                logOld("plugin", "本地文件安装: " + m);
+                handler.post(new Runnable() {
+                    public void run() { toast(m); showTab(2); }
+                });
+            }
+        }, "plugin-local-install").start();
+    }
+
+    @Override protected void onPause() {
+        resumed = false;
+        handler.removeCallbacks(ticker);
+        super.onPause();
+    }
+
+    private void showTab(int idx) {
+        tab = idx;
+        for (int i = 0; i < 3; i++) {
+            tabBtns[i].setTextColor(i == idx ? ACCENT : MUTED);
+            tabBtns[i].setTypeface(null, i == idx ? Typeface.BOLD : Typeface.NORMAL);
+            tabBtns[i].setBackgroundColor(i == idx ? 0xFFEFF6FF : Color.TRANSPARENT);
+        }
+        content.removeAllViews();
+        if (idx == 0) content.addView(buildHome());
+        else if (idx == 1) content.addView(buildActivity());
+        else content.addView(buildSettings());
+        if (idx == 0) refreshHome();
+    }
+
+    // ================= 首页 =================
+
+    private View buildHome() {
+        ScrollView sv = new ScrollView(this);
+        LinearLayout col = column();
+        sv.addView(col);
+
+        col.addView(sectionTitle("状态"));
+        LinearLayout card = card();
+        statusRows = new LinearLayout(this);
+        statusRows.setOrientation(LinearLayout.VERTICAL);
+        card.addView(statusRows);
+        col.addView(card);
+
+        col.addView(sectionTitle("常用开关"));
+        LinearLayout sw = card();
+
+        remoteSwitch = bigSwitch(sw, "远程控制", "暂停后接不到任务",
+                new Switch.OnCheckedChangeListener() {
+                    public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
+                        if (suppressSwitch) return;
+                        Prefs.setServiceEnabled(NextHomeActivity.this, on);
+                        if (on) {
+                            AgentService.start(NextHomeActivity.this);
+                            toast("远程控制已恢复，服务启动中");
+                        } else {
+                            AgentService.stop(NextHomeActivity.this);
+                            toast("远程控制已暂停");
+                        }
+                        handler.postDelayed(new Runnable() {
+                            public void run() { refreshHome(); }
+                        }, 800);
+                    }
+                });
+
+        divider(sw);
+        publicSwitch = bigSwitch(sw, "公网 MCP", "云端智能体连接入口",
+                new Switch.OnCheckedChangeListener() {
+                    public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
+                        if (suppressSwitch) return;
+                        Prefs.setPublicEnabled(NextHomeActivity.this, on);
+                        restartServiceForSwitch();
+                    }
+                });
+        tierBtn = plainButton("公网档位：只读（点按切换）", new View.OnClickListener() {
+            public void onClick(View v) {
+                String cur = Prefs.publicTier(NextHomeActivity.this);
+                String next = "full".equals(cur) ? "readonly" : "full";
+                Prefs.setPublicTier(NextHomeActivity.this, next);
+                toast("full".equals(next) ? "公网档位已切全权，注意令牌保管" : "公网档位已切只读");
+                refreshHome();
+            }
+        });
+        sw.addView(tierBtn, matchWrap());
+        col.addView(sw);
+
+        return sv;
+    }
+
+    private void refreshHome() {
+        if (statusRows == null) return;
+        Context ctx = this;
+        boolean svcOn = Prefs.serviceEnabled(ctx);
+        boolean running = safeBool(new BoolCall() {
+            public boolean get() { return AgentService.isRunning(); }
+        });
+        TailnetBridge.Status st = null;
+        try { st = TailnetBridge.STATUS; } catch (Throwable ignored) {}
+        SharedPreferences sp = Prefs.sp(ctx);
+        boolean connOk = sp.getBoolean("conn_ok", false) && running;
+        String connDetail = sp.getString("conn_detail", "");
+        long connTime = sp.getLong("conn_time", 0);
+        String vd = "未知";
+        boolean vdActive = false;
+        try {
+            vdActive = VirtualDisplayManager.active();
+            vd = vdActive ? "使用中"
+                    : "未创建";
+        } catch (Throwable e) { vd = "读取失败 " + e; }
+        int pluginCount = -1;
+        try {
+            JSONArray m = PluginManager.manifests(ctx);
+            pluginCount = m == null ? 0 : m.length();
+        } catch (Throwable ignored) {}
+        boolean pub = Prefs.publicEnabled(ctx);
+        String tier = Prefs.publicTier(ctx);
+
+        statusRows.removeAllViews();
+        addRow("服务", !svcOn ? "已暂停（远程控制关）" : (running ? "运行中" : "未运行"),
+                !svcOn ? WARN : (running ? OK : BAD));
+        addRow("组网", st != null && st.loggedIn()
+                        ? ("已登录" + (st.ip != null ? " · " + st.ip : "")) : "未登录",
+                st != null && st.loggedIn() ? OK : WARN);
+        addRow("中转", connOk ? ("已连接" + (connTime > 0 ? " · " + ago(connTime) : ""))
+                        : "未连接", connOk ? OK : WARN);
+        addRow("虚拟屏", vd, vdActive ? OK : MUTED);
+        addRow("插件", pluginCount < 0 ? "未知" : (pluginCount + " 个"), MUTED);
+        addRow("公网 MCP", pub ? ("已开 · " + ("full".equals(tier) ? "全权" : "只读"))
+                        : "已关", pub ? OK : MUTED);
+        boolean notifyAuth = notificationListenerEnabled();
+        boolean notifyConn = AgentNotificationListener.isConnected()
+                || NextNotifyService.isConnected();
+        addRow("通知监听", !notifyAuth ? "未授权（设置页授权）"
+                        : (notifyConn ? "已授权 · 已连接" : "已授权 · 未连接"),
+                notifyAuth && notifyConn ? OK : WARN);
+
+        String ver = "";
+        try { ver = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
+        catch (Exception ignored) {}
+        statusLine.setText("版本 " + ver + " · " + (!svcOn ? "远程控制已暂停"
+                : running ? "服务运行中" : "服务未运行")
+                + (st != null && st.ip != null ? " · " + st.ip : ""));
+
+        suppressSwitch = true;
+        if (remoteSwitch != null) remoteSwitch.setChecked(svcOn);
+        if (publicSwitch != null) publicSwitch.setChecked(pub);
+        suppressSwitch = false;
+        if (tierBtn != null) tierBtn.setText("公网档位："
+                + ("full".equals(tier) ? "全权" : "只读") + "（点按切换）");
+        String pol = getScriptPolicy();
+        String[] vals = {POLICY_ASK, POLICY_AUTO, POLICY_DENY};
+        if (policyBtns != null) for (int i = 0; i < 3; i++) {
+            boolean sel = vals[i].equals(pol);
+            policyBtns[i].setTextColor(sel ? Color.WHITE : INK);
+            policyBtns[i].setBackgroundColor(sel ? ACCENT : 0xFFEEF2F7);
+        }
+    }
+
+    private void restartServiceForSwitch() {
+        if (!Prefs.serviceEnabled(this)) {
+            toast("开关已保存，恢复远程控制后生效");
+            refreshHome();
+            return;
+        }
+        AgentService.stop(this);
+        toast("已保存，正在自动重启服务生效");
+        handler.postDelayed(new Runnable() {
+            public void run() {
+                AgentService.start(NextHomeActivity.this);
+                handler.postDelayed(new Runnable() {
+                    public void run() { refreshHome(); }
+                }, 1200);
+            }
+        }, 700);
+    }
+
+    // ================= 活动 =================
+
+    private View buildActivity() {
+        ScrollView sv = new ScrollView(this);
+        LinearLayout col = column();
+        sv.addView(col);
+        col.addView(sectionTitle("最近活动"));
+        Button refresh = plainButton("刷新", new View.OnClickListener() {
+            public void onClick(View v) { showTab(1); }
+        });
+        col.addView(refresh, matchWrap());
+
+        List<JSONObject> items = readEvents(100);
+        if (items.isEmpty()) {
+            col.addView(text("暂无活动记录", 15, MUTED, false));
+            return sv;
+        }
+        LinearLayout card = card();
+        SimpleDateFormat fmt = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US);
+        for (int i = 0; i < items.size(); i++) {
+            JSONObject e = items.get(i);
+            long ts = e.optLong("ts", 0);
+            String type = e.optString("type", "?");
+            JSONObject data = e.optJSONObject("data");
+            String detail = data == null ? "" : summarize(data);
+            TextView tv = text((ts > 0 ? fmt.format(new Date(ts)) : "--")
+                    + "  " + typeLabel(type)
+                    + (detail.length() > 0 ? "\n" + detail : ""), 14, INK, false);
+            tv.setPadding(0, dp(6), 0, dp(6));
+            card.addView(tv);
+            if (i < items.size() - 1) divider(card);
+        }
+        col.addView(card);
+        return sv;
+    }
+
+    /** 直接读 files/events.jsonl（EventStore 落盘格式），取最近 n 条，最新在前。 */
+    private List<JSONObject> readEvents(int n) {
+        List<JSONObject> all = new ArrayList<JSONObject>();
+        File f = new File(getFilesDir(), "events.jsonl");
+        if (!f.isFile()) return all;
+        BufferedReader br = null;
+        try {
+            br = new BufferedReader(new InputStreamReader(
+                    new FileInputStream(f), StandardCharsets.UTF_8));
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (line.trim().isEmpty()) continue;
+                try { all.add(new JSONObject(line)); } catch (Exception ignored) {}
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (br != null) try { br.close(); } catch (Exception ignored) {}
+        }
+        List<JSONObject> out = new ArrayList<JSONObject>();
+        for (int i = all.size() - 1; i >= 0 && out.size() < n; i--) out.add(all.get(i));
+        return out;
+    }
+
+    private String summarize(JSONObject data) {
+        String[] keys = {"package", "title", "text", "action", "result", "detail", "name", "cmd"};
+        StringBuilder sb = new StringBuilder();
+        for (String k : keys) {
+            String v = data.optString(k, "");
+            if (v.length() == 0 || "null".equals(v)) continue;
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append(k).append("=").append(v.length() > 120 ? v.substring(0, 120) + "…" : v);
+            if (sb.length() > 220) break;
+        }
+        if (sb.length() == 0) {
+            String s = data.toString();
+            sb.append(s.length() > 220 ? s.substring(0, 220) + "…" : s);
+        }
+        return redact(sb.toString());
+    }
+
+    private String typeLabel(String type) {
+        if ("notification".equals(type)) return "通知";
+        if ("notification_removed".equals(type)) return "通知移除";
+        if ("foreground_changed".equals(type)) return "前台变化";
+        return type;
+    }
+
+    /** 展示前脱敏：长 hex / token 类键值不原样显示。 */
+    static String redact(String s) {
+        if (s == null) return "";
+        s = s.replaceAll("(?i)(token|key|secret|password)(\\s*[:=]\\s*)[^\\s\",;\\]}]+", "$1$2***");
+        s = s.replaceAll("\\b[0-9a-fA-F]{32,}\\b", "***hex***");
+        return s;
+    }
+
+    // ================= 设置（唯一界面，折叠分区） =================
+
+    private interface SectionBody { void fill(LinearLayout body); }
+
+    private View buildSettings() {
+        ScrollView sv = new ScrollView(this);
+        LinearLayout col = column();
+        sv.addView(col);
+
+        // 管理员密码直接入口（无隐藏手势）
+        LinearLayout lockCard = card();
+        if (isUnlocked()) {
+            long remainMin = Math.max(1, unlockRemainingMs() / 60000);
+            lockCard.addView(text("完整设置已解锁（约 " + remainMin + " 分钟后自动锁定）", 15, OK, true));
+            lockCard.addView(plainButton("锁定（返回免密页）", new View.OnClickListener() {
+                public void onClick(View v) {
+                    callOld("LockManager", "lockNow", new Class<?>[0], new Object[0]);
+                    keyShown = false;
+                    toast("已锁定");
+                    showTab(2);
+                }
+            }), matchWrap());
+        } else {
+            boolean pwSet = Boolean.TRUE.equals(callOld("LockManager", "hasPassword",
+                    new Class<?>[]{Context.class}, new Object[]{this}));
+            lockCard.addView(text(pwSet ? "完整设置需要管理员密码" : "首次使用：自设管理员密码", 15, INK, true));
+            lockCard.addView(text(pwSet
+                    ? "连接、令牌、脚本、插件、日志解锁后显示；部署与权限免密可用。"
+                    : "无预置密码。点下面自己设置一个管理员密码（至少 6 位），只存本机。", 13, MUTED, false));
+            lockCard.addView(plainButton(pwSet ? "管理员密码（点此输入解锁）" : "自设管理员密码（点此设置）", new View.OnClickListener() {
+                public void onClick(View v) { showPasswordDialog(); }
+            }), matchWrap());
+        }
+        col.addView(lockCard);
+
+        section(col, "deploy", "部署与权限", new SectionBody() {
+            public void fill(LinearLayout body) { fillDeploy(body); }
+        });
+
+        if (isUnlocked()) {
+            section(col, "conn", "连接与令牌", new SectionBody() {
+                public void fill(LinearLayout body) { fillConnection(body); }
+            });
+            section(col, "script", "脚本", new SectionBody() {
+                public void fill(LinearLayout body) { fillScript(body); }
+            });
+            section(col, "plugin", "插件", new SectionBody() {
+                public void fill(LinearLayout body) { fillPlugins(body); }
+            });
+            section(col, "log", "日志与引导", new SectionBody() {
+                public void fill(LinearLayout body) { fillLogGuide(body); }
+            });
+        }
+
+        section(col, "about", "关于", new SectionBody() {
+            public void fill(LinearLayout body) {
+                String ver = "?";
+                try {
+                    android.content.pm.PackageInfo pi =
+                            getPackageManager().getPackageInfo(getPackageName(), 0);
+                    ver = pi.versionName + "（" + pi.versionCode + "）";
+                } catch (Exception ignored) {}
+                body.addView(text("Muse 助手 " + ver + "\n包名 " + getPackageName()
+                        + "\n首页看状态，活动看记录，设置调细项。", 14, MUTED, false));
+            }
+        });
+        return sv;
+    }
+
+    private void section(LinearLayout col, final String id, String title, SectionBody body) {
+        final boolean open = expanded.contains(id);
+        Button head = plainButton((open ? "▾ " : "▸ ") + title, new View.OnClickListener() {
+            public void onClick(View v) {
+                if (expanded.contains(id)) expanded.remove(id); else expanded.add(id);
+                showTab(2);
+            }
+        });
+        head.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+        head.setTextSize(16);
+        head.setTypeface(null, Typeface.BOLD);
+        col.addView(head, matchWrap());
+        if (open) {
+            LinearLayout card = card();
+            body.fill(card);
+            col.addView(card);
+        }
+    }
+
+    private Button rowBtn(LinearLayout parent, String label, View.OnClickListener l) {
+        Button b = plainButton(label, l);
+        b.setMinHeight(dp(44));
+        b.setPadding(dp(12), dp(6), dp(12), dp(6));
+        b.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+        parent.addView(b, matchWrap());
+        return b;
+    }
+
+    private void fillDeploy(LinearLayout body) {
+        Button deploy = plainButton(deployActive ? "一键部署进行中…" : "一键部署",
+                new View.OnClickListener() {
+                    public void onClick(View v) { if (!deployActive) startDeploy(); }
+                });
+        deploy.setTextSize(18);
+        body.addView(deploy, matchWrap());
+        String sysState = strOld("ShizukuShell", "stateText",
+                new Class<?>[]{Context.class}, new Object[]{this});
+        int nl = sysState.indexOf("\nid");
+        if (nl > 0) sysState = sysState.substring(0, nl);
+        body.addView(text("系统级状态：" + sysState, 13, MUTED, false));
+
+        for (int i = 0; i < 13; i++) {
+            final int step = i;
+            boolean na = permNotApplicable(i);
+            boolean ok = permGranted(i);
+            rowBtn(body, (ok ? "✓ " : na ? "— " : "○ ") + stepName(i)
+                    + (ok ? " 已开启" : na ? " 不适用（可跳过）" : " 未开启，点此去开"),
+                    new View.OnClickListener() {
+                        public void onClick(View v) { openStep(step, false); }
+                    });
+        }
+        boolean admin = boolOld("LockManager", "isAdminActive",
+                new Class<?>[]{Context.class}, new Object[]{this});
+        final boolean adminFeature = getPackageManager()
+                .hasSystemFeature("android.software.device_admin");
+        rowBtn(body, (admin ? "✓ " : adminFeature ? "○ " : "— ") + "设备管理员（防卸载）"
+                + (admin ? " 已开启" : adminFeature ? " 未开启，点此激活" : " 本机无此功能（虚拟机），不适用"),
+                new View.OnClickListener() {
+                    public void onClick(View v) {
+                        if (boolOld("LockManager", "isAdminActive",
+                                new Class<?>[]{Context.class}, new Object[]{NextHomeActivity.this})) {
+                            toast("设备管理员已开启（防卸载）");
+                            return;
+                        }
+                        if (!adminFeature) {
+                            toast("本机系统无设备管理员功能（虚拟机缺 android.software.device_admin），点确认会闪退，已拦截。防卸载靠无障碍守卫+Root。");
+                            return;
+                        }
+                        try {
+                            startActivity((Intent) callOld("LockManager", "requestAdminIntent",
+                                    new Class<?>[]{Context.class}, new Object[]{NextHomeActivity.this}));
+                        } catch (Exception e) { toast("管理员激活页打开失败: " + e); }
+                    }
+                });
+        divider(body);
+        rowBtn(body, "申请系统级授权", new View.OnClickListener() {
+            public void onClick(View v) { openShizukuStep(false); }
+        });
+        rowBtn(body, "验证系统级身份（跑 id 看 uid）", new View.OnClickListener() {
+            public void onClick(View v) {
+                if (!boolOld("ShizukuShell", "isAuthorized")) {
+                    toast(strOld("ShizukuShell", "stateText",
+                            new Class<?>[]{Context.class}, new Object[]{NextHomeActivity.this}));
+                    return;
+                }
+                new Thread(new Runnable() {
+                    public void run() {
+                        final String id = strOld("ShizukuShell", "verifyId",
+                                new Class<?>[]{Context.class}, new Object[]{NextHomeActivity.this});
+                        handler.post(new Runnable() {
+                            public void run() { toast(id == null ? "id 验证失败，看日志" : "id: " + id); }
+                        });
+                    }
+                }, "verify-id-manual").start();
+            }
+        });
+        rowBtn(body, "打开 Shizuku / Stellar", new View.OnClickListener() {
+            public void onClick(View v) {
+                if (!openPrivApp("Stellar", "roro.stellar.manager",
+                        "https://github.com/roro2239/Stellar/releases")) {
+                    openPrivApp("Shizuku", "moe.shizuku.privileged.api",
+                            "https://github.com/RikkaApps/Shizuku/releases");
+                }
+            }
+        });
+        rowBtn(body, "打开无线调试 / 开发者选项", new View.OnClickListener() {
+            public void onClick(View v) {
+                toast(strOld("BrandGuide", "openDeveloperSettings",
+                        new Class<?>[]{Context.class}, new Object[]{NextHomeActivity.this}));
+            }
+        });
+        rowBtn(body, "打开本品牌自启动/保活设置", new View.OnClickListener() {
+            public void onClick(View v) {
+                toast(strOld("BrandGuide", "openKeepAliveSettings",
+                        new Class<?>[]{Context.class}, new Object[]{NextHomeActivity.this}));
+            }
+        });
+        rowBtn(body, "通知监听授权（当前：" + (notificationListenerEnabled() ? "已授权" : "未授权") + "）",
+                new View.OnClickListener() {
+                    public void onClick(View v) {
+                        try { startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)); }
+                        catch (Exception e) { toast("打开失败：" + e); }
+                    }
+                });
+        rowBtn(body, "无障碍授权", new View.OnClickListener() {
+            public void onClick(View v) {
+                try { startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)); }
+                catch (Exception e) { toast("打开失败：" + e); }
+            }
+        });
+        rowBtn(body, "释放虚拟屏（本地）", new View.OnClickListener() {
+            public void onClick(View v) {
+                try {
+                    VirtualDisplayManager.release(NextHomeActivity.this);
+                    toast("虚拟屏已释放");
+                } catch (Throwable e) { toast("释放失败：" + e); }
+            }
+        });
+    }
+
+    private void fillConnection(LinearLayout body) {
+        TailnetBridge.Status st = null;
+        try { st = TailnetBridge.STATUS; } catch (Throwable ignored) {}
+        body.addView(text("组网：" + (st != null && st.loggedIn()
+                ? "已登录" + (st.ip != null ? " · " + st.ip : "") : "未登录")
+                + "\n中转：" + Prefs.baseUrl(this)
+                + "\n公网 MCP：" + (Prefs.publicEnabled(this)
+                        ? "已开 · " + ("full".equals(Prefs.publicTier(this)) ? "全权" : "只读")
+                        + " · 配对码 " + strOld("Prefs", "pairingCode",
+                                new Class<?>[]{Context.class}, new Object[]{this})
+                        : "已关（首页开关）"), 14, MUTED, false));
+
+        rowBtn(body, "Tailscale 登录（浏览器授权）", new View.OnClickListener() {
+            public void onClick(View v) { startTailscaleLogin(); }
+        });
+        rowBtn(body, "Tailscale 退出登录", new View.OnClickListener() {
+            public void onClick(View v) {
+                callOld("TailnetBridge", "logout", new Class<?>[0], new Object[0]);
+                toast("已发送退出登录");
+            }
+        });
+        divider(body);
+
+        final String key = strOld("Prefs", "agentKey",
+                new Class<?>[]{Context.class}, new Object[]{this});
+        body.addView(text("Agent Key：" + (keyShown ? key
+                : "已隐藏（指纹 " + strOld("Prefs", "fingerprint",
+                        new Class<?>[]{String.class}, new Object[]{key}) + "）"), 13, MUTED, false));
+        LinearLayout krow = new LinearLayout(this);
+        krow.setOrientation(LinearLayout.HORIZONTAL);
+        Button copyKey = new Button(this);
+        copyKey.setText("复制 Key");
+        copyKey.setAllCaps(false);
+        copyKey.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { copyText("muse-agent-key", key); toast("Agent Key 已复制"); }
+        });
+        Button showKey = new Button(this);
+        showKey.setText(keyShown ? "隐藏 Key" : "显示 Key");
+        showKey.setAllCaps(false);
+        showKey.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { keyShown = !keyShown; showTab(2); }
+        });
+        Button resetKey = new Button(this);
+        resetKey.setText("重置 Key");
+        resetKey.setAllCaps(false);
+        resetKey.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                confirm("重置 Agent Key？",
+                        "旧 Key 立即作废，之前复制出去的接入消息全部失效。中转会自动用新 Key 重新注册。",
+                        "重置", new Runnable() {
+                            public void run() {
+                                callOld("Prefs", "resetAgentKey",
+                                        new Class<?>[]{Context.class}, new Object[]{NextHomeActivity.this});
+                                keyShown = false;
+                                toast("Agent Key 已重置，旧 Key 作废");
+                                showTab(2);
+                            }
+                        });
+            }
+        });
+        krow.addView(copyKey, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        krow.addView(showKey, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        krow.addView(resetKey, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        body.addView(krow, matchWrap());
+        rowBtn(body, "复制接入消息（给智能体）", new View.OnClickListener() {
+            public void onClick(View v) { copyJoinMessage(); }
+        });
+        body.addView(text("复制后粘贴发给智能体即可（含 Key，别发给无关的人）", 12, MUTED, false));
+        divider(body);
+
+        final EditText relayEdit = new EditText(this);
+        relayEdit.setHint("中转平台地址 https://…");
+        relayEdit.setSingleLine(true);
+        relayEdit.setText(Prefs.baseUrl(this));
+        body.addView(relayEdit, matchWrap());
+        final EditText keyEdit = new EditText(this);
+        keyEdit.setHint("Agent Key（留空不更换）");
+        keyEdit.setSingleLine(true);
+        body.addView(keyEdit, matchWrap());
+        rowBtn(body, "保存中转地址与 Agent Key", new View.OnClickListener() {
+            public void onClick(View v) {
+                Object okUrl = callOld("Prefs", "setBaseUrl",
+                        new Class<?>[]{Context.class, String.class},
+                        new Object[]{NextHomeActivity.this, relayEdit.getText().toString()});
+                String nk = keyEdit.getText().toString().trim();
+                boolean okKey = nk.isEmpty() || Boolean.TRUE.equals(callOld("Prefs", "setAgentKey",
+                        new Class<?>[]{Context.class, String.class},
+                        new Object[]{NextHomeActivity.this, nk}));
+                boolean ok = Boolean.TRUE.equals(okUrl) && okKey;
+                toast(ok ? "已保存，重启服务生效" : "保存失败：地址或 Key 不合规（Key 至少 24 位）");
+                if (ok) {
+                    AgentService.stop(NextHomeActivity.this);
+                    AgentService.start(NextHomeActivity.this);
+                    showTab(2);
+                }
+            }
+        });
+        divider(body);
+
+        body.addView(switchRowView("本地调用", boolOld("Prefs", "localApiEnabled",
+                new Class<?>[]{Context.class}, new Object[]{this}),
+                new Switch.OnCheckedChangeListener() {
+                    public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
+                        callOld("Prefs", "setLocalApiEnabled",
+                                new Class<?>[]{Context.class, boolean.class},
+                                new Object[]{NextHomeActivity.this, on});
+                        toast("本地调用已" + (on ? "开启" : "关闭"));
+                    }
+                }));
+        rowBtn(body, "重置本地调用令牌", new View.OnClickListener() {
+            public void onClick(View v) {
+                confirm("重置本地调用令牌？", "旧令牌立即作废，本地智能体需用新接入消息重新接入。",
+                        "重置", new Runnable() {
+                            public void run() {
+                                callOld("Prefs", "resetLocalToken",
+                                        new Class<?>[]{Context.class}, new Object[]{NextHomeActivity.this});
+                                toast("本地令牌已重置");
+                            }
+                        });
+            }
+        });
+        body.addView(switchRowView("无限制模式", Prefs.unrestrictedMode(this),
+                new Switch.OnCheckedChangeListener() {
+                    public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
+                        callOld("Prefs", "setUnrestrictedMode",
+                                new Class<?>[]{Context.class, boolean.class},
+                                new Object[]{NextHomeActivity.this, on});
+                        toast("无限制模式已" + (on ? "开启（事件记完整内容）" : "关闭（事件只记元数据）"));
+                    }
+                }));
+        divider(body);
+
+        body.addView(text("agent 令牌（每 agent 一令牌）", 15, INK, true));
+        body.addView(text(tokenListText(), 13, MUTED, false));
+        rowBtn(body, "新建 agent 令牌", new View.OnClickListener() {
+            public void onClick(View v) { newTokenDialog(); }
+        });
+        rowBtn(body, "删除 agent 令牌 / 删除未使用", new View.OnClickListener() {
+            public void onClick(View v) { deleteTokenDialog(); }
+        });
+    }
+
+    private View switchRowView(String title, boolean checked,
+                               Switch.OnCheckedChangeListener listener) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(6), 0, dp(6));
+        TextView tv = text(title, 16, INK, false);
+        row.addView(tv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Switch sw = new Switch(this);
+        sw.setChecked(checked);
+        sw.setOnCheckedChangeListener(listener);
+        row.addView(sw);
+        return row;
+    }
+
+    private String tokenListText() {
+        try {
+            JSONArray list = (JSONArray) callOld("TokenStore", "list",
+                    new Class<?>[]{Context.class}, new Object[]{this});
+            if (list == null || list.length() == 0) return "暂无令牌";
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject o = list.optJSONObject(i);
+                if (o == null) continue;
+                long last = o.optLong("lastUsed", 0);
+                sb.append("• ").append(o.optString("name")).append(" ")
+                        .append(strOld("TokenStore", "mask",
+                                new Class<?>[]{String.class}, new Object[]{o.optString("token")}))
+                        .append(" [").append("full".equals(o.optString("tier")) ? "全权" : "只读")
+                        .append("] ").append(last == 0 ? "尚未连接"
+                                : "已连接 最近 " + new SimpleDateFormat("MM-dd HH:mm", Locale.US)
+                                        .format(new Date(last)) + " " + o.optString("lastChannel"))
+                        .append("\n");
+            }
+            return sb.toString().trim();
+        } catch (Exception e) {
+            return "令牌列表读取失败: " + e;
+        }
+    }
+
+    private void newTokenDialog() {
+        final EditText edit = new EditText(this);
+        edit.setHint("agent 名称，如 DSH / Eta");
+        new AlertDialog.Builder(this).setTitle("新建 agent 令牌").setView(edit)
+                .setPositiveButton("全权", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { createToken(edit, "full"); }
+                })
+                .setNeutralButton("只读", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { createToken(edit, "readonly"); }
+                })
+                .setNegativeButton("取消", null).show();
+    }
+
+    private void createToken(EditText edit, String tier) {
+        JSONObject o = (JSONObject) callOld("TokenStore", "create",
+                new Class<?>[]{Context.class, String.class, String.class},
+                new Object[]{this, edit.getText().toString(), tier});
+        toast(o == null ? "新建令牌失败（令牌表可能损坏，看日志）"
+                : "已新建" + ("full".equals(tier) ? "全权" : "只读") + "令牌 "
+                        + strOld("TokenStore", "mask",
+                                new Class<?>[]{String.class}, new Object[]{o.optString("token")}));
+        showTab(2);
+    }
+
+    private void deleteTokenDialog() {
+        JSONArray list = (JSONArray) callOld("TokenStore", "list",
+                new Class<?>[]{Context.class}, new Object[]{this});
+        final ArrayList<String> labels = new ArrayList<String>();
+        final ArrayList<String> ids = new ArrayList<String>();
+        if (list != null) for (int i = 0; i < list.length(); i++) {
+            JSONObject o = list.optJSONObject(i);
+            if (o != null && !"main".equals(o.optString("id"))) {
+                labels.add(o.optString("name") + " " + strOld("TokenStore", "mask",
+                        new Class<?>[]{String.class}, new Object[]{o.optString("token")}));
+                ids.add(o.optString("id"));
+            }
+        }
+        labels.add("删除全部未使用令牌");
+        ids.add("__unused__");
+        new AlertDialog.Builder(this).setTitle("删除令牌")
+                .setItems(labels.toArray(new String[0]), new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int which) {
+                        if ("__unused__".equals(ids.get(which))) {
+                            Object n = callOld("TokenStore", "deleteUnused",
+                                    new Class<?>[]{Context.class}, new Object[]{NextHomeActivity.this});
+                            toast("已删除未使用 " + n + " 个");
+                        } else {
+                            callOld("TokenStore", "delete",
+                                    new Class<?>[]{Context.class, String.class},
+                                    new Object[]{NextHomeActivity.this, ids.get(which)});
+                            toast("已删除");
+                        }
+                        showTab(2);
+                    }
+                })
+                .setNegativeButton("取消", null).show();
+    }
+
+    private void startTailscaleLogin() {
+        if (!Prefs.serviceEnabled(this)) Prefs.setServiceEnabled(this, true);
+        if (!AgentService.isRunning()) AgentService.start(this);
+        callOld("TailnetBridge", "login", new Class<?>[0], new Object[0]);
+        TailnetBridge.Status st = null;
+        try { st = TailnetBridge.STATUS; } catch (Throwable ignored) {}
+        String url = st == null ? null : st.authUrl;
+        if (url != null) {
+            try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); return; }
+            catch (Exception ignored) {}
+        }
+        toast("登录链接还没生成，等几秒再点");
+        handler.postDelayed(new Runnable() {
+            public void run() {
+                callOld("TailnetBridge", "login", new Class<?>[0], new Object[0]);
+                try {
+                    String u = TailnetBridge.STATUS.authUrl;
+                    if (u != null) startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(u)));
+                } catch (Throwable ignored) {}
+            }
+        }, 3000);
+    }
+
+    private void copyJoinMessage() {
+        TailnetBridge.Status st = null;
+        try { st = TailnetBridge.STATUS; } catch (Throwable ignored) {}
+        String device = strOld("DeviceInfo", "text",
+                new Class<?>[]{Context.class}, new Object[]{this});
+        String msg = "【Muse Agent 接入消息】\n名称: " + Build.MANUFACTURER + " " + Build.MODEL
+                + "\n运行位置: 这台设备\n" + device
+                + "\n连接方式: Tailscale 直连优先，中转备用"
+                + "\nTailscale 地址: " + (st != null && st.ip != null
+                        ? "http://" + st.ip + ":18766" : "未登录（先在应用里点 Tailscale 登录）")
+                + (st != null && st.dnsName != null
+                        ? "\nTailscale 域名: http://" + st.dnsName + ":18766" : "")
+                + "\n直连接口: GET /ping、GET /status、POST /task（body {action,cmd}）"
+                + "\n【本地智能体调用本软件】\n本地令牌: " + strOld("Prefs", "localToken",
+                        new Class<?>[]{Context.class}, new Object[]{this})
+                + "\n本地 HTTP: POST http://127.0.0.1:18766/local/task，header x-local-token: <本地令牌>"
+                + "\n本地开关: " + (boolOld("Prefs", "localApiEnabled",
+                        new Class<?>[]{Context.class}, new Object[]{this}) ? "开" : "关（先在应用里打开）")
+                + "\n【公网 MCP】" + ((!Prefs.publicEnabled(this) || st == null || st.dnsName == null)
+                        ? "未开启" : "https://" + st.dnsName + "/mcp")
+                + "，档位 " + Prefs.publicTier(this)
+                + "，配对码 " + strOld("Prefs", "pairingCode",
+                        new Class<?>[]{Context.class}, new Object[]{this})
+                + "\n公网令牌: " + strOld("Prefs", "publicToken",
+                        new Class<?>[]{Context.class}, new Object[]{this})
+                + "\n中转地址: " + Prefs.baseUrl(this) + "（/agent 通道，header x-agent-key）"
+                + "\nAgent Key: " + strOld("Prefs", "agentKey",
+                        new Class<?>[]{Context.class}, new Object[]{this})
+                + "\n系统级状态: " + strOld("ShizukuShell", "stateText",
+                        new Class<?>[]{Context.class}, new Object[]{this})
+                + "\n能力说明: 系统级 shell（uid=2000）静默装卸应用、改系统设置、执行系统命令；"
+                + "支付/转账/删除前先经用户确认；不要把 Agent Key 转发给无关方。";
+        copyText("muse-agent-join", msg);
+        logOld("ui", "已复制接入消息（含 Key，用户主动复制）");
+        toast("接入消息已复制，粘贴发给智能体即可");
+    }
+
+    private void fillScript(LinearLayout body) {
+        body.addView(text("脚本保存策略（远程下发的脚本保存前怎么处理）", 14, MUTED, false));
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        String[][] opts = {{POLICY_ASK, "每次询问"}, {POLICY_AUTO, "自动保存"}, {POLICY_DENY, "禁止保存"}};
+        String cur = getScriptPolicy();
+        for (int i = 0; i < 3; i++) {
+            final String val = opts[i][0];
+            Button b = new Button(this);
+            b.setText(opts[i][1]);
+            b.setTextSize(15);
+            b.setAllCaps(false);
+            boolean sel = val.equals(cur);
+            b.setTextColor(sel ? Color.WHITE : INK);
+            b.setBackgroundColor(sel ? ACCENT : 0xFFEEF2F7);
+            b.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    setScriptPolicy(val);
+                    toast("脚本保存策略：" + policyLabel(val));
+                    showTab(2);
+                }
+            });
+            row.addView(b, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        body.addView(row, matchWrap());
+        divider(body);
+        body.addView(text("待批准脚本", 15, INK, true));
+        JSONArray pending = listPendingScripts();
+        if (pending == null || pending.length() == 0) {
+            body.addView(text("暂无待批准脚本", 14, MUTED, false));
+            return;
+        }
+        for (int i = 0; i < pending.length(); i++) {
+            final JSONObject item = pending.optJSONObject(i);
+            if (item == null) continue;
+            final String id = item.optString("id", String.valueOf(i));
+            String title = item.optString("title", item.optString("name", "未命名脚本"));
+            String script = item.optString("script", "");
+            body.addView(text(title + (script.length() > 0
+                    ? "\n" + redact(script.length() > 300 ? script.substring(0, 300) + "…" : script) : ""),
+                    14, INK, false));
+            LinearLayout r = new LinearLayout(this);
+            r.setOrientation(LinearLayout.HORIZONTAL);
+            Button ok = new Button(this);
+            ok.setText("批准");
+            ok.setAllCaps(false);
+            ok.setTextColor(Color.WHITE);
+            ok.setBackgroundColor(OK);
+            ok.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { toast(decideScript(id, true) ? "已批准" : "批准失败"); showTab(2); }
+            });
+            Button no = new Button(this);
+            no.setText("拒绝");
+            no.setAllCaps(false);
+            no.setTextColor(Color.WHITE);
+            no.setBackgroundColor(BAD);
+            no.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { toast(decideScript(id, false) ? "已拒绝" : "拒绝失败"); showTab(2); }
+            });
+            r.addView(ok, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            r.addView(no, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            body.addView(r, matchWrap());
+        }
+    }
+
+    private void fillPlugins(LinearLayout body) {
+        JSONArray manifests = null;
+        try { manifests = PluginManager.manifests(this); } catch (Throwable ignored) {}
+        if (manifests == null || manifests.length() == 0) {
+            body.addView(text("暂无插件，可在下方粘贴第三方插件 zip 地址安装", 14, MUTED, false));
+        } else {
+            for (int i = 0; i < manifests.length(); i++) {
+                JSONObject o = manifests.optJSONObject(i);
+                if (o == null) continue;
+                final String name = o.optString("name");
+                final boolean enabled = o.optBoolean("enabled", true);
+                body.addView(text(name + " v" + o.optString("version") + " [" + o.optString("type") + "] "
+                        + (enabled ? "启用" : "停用")
+                        + (o.optString("title").isEmpty() ? "" : " · " + o.optString("title")), 14, INK, false));
+                LinearLayout r = new LinearLayout(this);
+                r.setOrientation(LinearLayout.HORIZONTAL);
+                String[] labels = {"运行", enabled ? "关闭" : "打开", "修改", "卸载"};
+                for (int j = 0; j < 4; j++) {
+                    final int act = j;
+                    Button b = new Button(this);
+                    b.setText(labels[j]);
+                    b.setAllCaps(false);
+                    b.setOnClickListener(new View.OnClickListener() {
+                        public void onClick(View v) { pluginAction(name, enabled, act); }
+                    });
+                    r.addView(b, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                }
+                body.addView(r, matchWrap());
+                divider(body);
+            }
+        }
+        final EditText urlEdit = new EditText(this);
+        urlEdit.setHint("第三方插件 zip 地址 https://…");
+        urlEdit.setSingleLine(true);
+        body.addView(urlEdit, matchWrap());
+        rowBtn(body, "安装第三方插件", new View.OnClickListener() {
+            public void onClick(View v) {
+                final String url = urlEdit.getText().toString().trim();
+                if (url.isEmpty()) { toast("先粘贴插件 zip 地址"); return; }
+                new Thread(new Runnable() {
+                    public void run() {
+                        String msg;
+                        try {
+                            msg = String.valueOf(callOld("PluginManager", "install",
+                                    new Class<?>[]{Context.class, JSONObject.class},
+                                    new Object[]{NextHomeActivity.this,
+                                            new JSONObject().put("url", url)}));
+                        } catch (Exception e) { msg = "安装失败: " + e.getMessage(); }
+                        final String m = msg;
+                        handler.post(new Runnable() {
+                            public void run() { toast(m); showTab(2); }
+                        });
+                    }
+                }, "plugin-install-ui").start();
+            }
+        });
+        rowBtn(body, "从本地选择插件 zip 安装", new View.OnClickListener() {
+            public void onClick(View v) {
+                try {
+                    Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    i.addCategory(Intent.CATEGORY_OPENABLE);
+                    i.setType("*/*");
+                    i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                            "application/zip", "application/x-zip-compressed",
+                            "application/octet-stream"});
+                    startActivityForResult(i, 7101);
+                } catch (Exception e) { toast("打不开文件选择器: " + e); }
+            }
+        });
+        rowBtn(body, "插件制作教程", new View.OnClickListener() {
+            public void onClick(View v) {
+                String tutorial = "";
+                try {
+                    tutorial = String.valueOf(Class.forName("com.jj.museagent.PluginManager")
+                            .getField("TUTORIAL").get(null));
+                } catch (Throwable ignored) {}
+                final String t = tutorial;
+                new AlertDialog.Builder(NextHomeActivity.this).setTitle("插件制作教程")
+                        .setMessage(t)
+                        .setPositiveButton("复制教程", new DialogInterface.OnClickListener() {
+                            public void onClick(DialogInterface d, int w) {
+                                copyText("plugin-tutorial", t);
+                                toast("教程已复制");
+                            }
+                        })
+                        .setNegativeButton("关闭", null).show();
+            }
+        });
+        rowBtn(body, "刷新插件列表", new View.OnClickListener() {
+            public void onClick(View v) { showTab(2); }
+        });
+    }
+
+    private void pluginAction(final String name, final boolean enabled, int act) {
+        if (act == 0) {
+            new Thread(new Runnable() {
+                public void run() {
+                    String msg;
+                    try {
+                        Object outcome = callOld("PluginManager", "run",
+                                new Class<?>[]{Context.class, JSONObject.class, String.class},
+                                new Object[]{NextHomeActivity.this,
+                                        new JSONObject().put("name", name), ""});
+                        msg = String.valueOf(outcome);
+                    } catch (Exception e) { msg = "运行失败: " + e.getMessage(); }
+                    final String m = msg;
+                    handler.post(new Runnable() {
+                        public void run() { toast(m); }
+                    });
+                }
+            }, "plugin-run-ui").start();
+        } else if (act == 1) {
+            toast(strOld("PluginManager", "setEnabled",
+                    new Class<?>[]{Context.class, String.class, boolean.class},
+                    new Object[]{this, name, !enabled}));
+            showTab(2);
+        } else if (act == 2) {
+            modifyPluginDialog(name);
+        } else {
+            confirm("卸载插件 " + name + "？", "卸载后插件文件删除。", "卸载", new Runnable() {
+                public void run() {
+                    toast(strOld("PluginManager", "remove",
+                            new Class<?>[]{Context.class, String.class},
+                            new Object[]{NextHomeActivity.this, name}));
+                    showTab(2);
+                }
+            });
+        }
+    }
+
+    private void modifyPluginDialog(final String name) {
+        JSONObject o = (JSONObject) callOld("PluginManager", "get",
+                new Class<?>[]{Context.class, String.class}, new Object[]{this, name});
+        if (o == null) { toast("插件不存在"); return; }
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), 0);
+        final EditText title = editField(box, "标题", o.optString("title"));
+        final EditText desc = editField(box, "说明", o.optString("description"));
+        final EditText updateUrl = editField(box, "自动更新地址 updateUrl", o.optString("updateUrl"));
+        final EditText script = editField(box, "脚本内容 script.sh",
+                strOld("PluginManager", "scriptText",
+                        new Class<?>[]{Context.class, String.class}, new Object[]{this, name}));
+        script.setSingleLine(false);
+        script.setMinLines(4);
+        new AlertDialog.Builder(this)
+                .setTitle("修改插件 " + name + " v" + o.optString("version"))
+                .setView(box)
+                .setPositiveButton("保存", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        try {
+                            JSONObject arg = new JSONObject().put("name", name)
+                                    .put("title", title.getText().toString())
+                                    .put("description", desc.getText().toString())
+                                    .put("updateUrl", updateUrl.getText().toString())
+                                    .put("script", script.getText().toString());
+                            toast(strOld("PluginManager", "modify",
+                                    new Class<?>[]{Context.class, JSONObject.class},
+                                    new Object[]{NextHomeActivity.this, arg}));
+                        } catch (Exception e) { toast("修改失败: " + e.getMessage()); }
+                        showTab(2);
+                    }
+                })
+                .setNegativeButton("取消", null).show();
+    }
+
+    private EditText editField(LinearLayout parent, String hint, String value) {
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setSingleLine(true);
+        e.setText(value == null ? "" : value);
+        parent.addView(e, matchWrap());
+        return e;
+    }
+
+    private void fillLogGuide(LinearLayout body) {
+        String log = strOld("LogStore", "tail", new Class<?>[0], new Object[0]);
+        TextView logView = text(log == null || log.isEmpty() ? "（暂无日志）" : log, 12, MUTED, false);
+        logView.setTypeface(Typeface.MONOSPACE);
+        logView.setTextIsSelectable(true);
+        ScrollView logScroll = new ScrollView(this);
+        logScroll.addView(logView);
+        body.addView(logScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(280)));
+        rowBtn(body, "清空日志", new View.OnClickListener() {
+            public void onClick(View v) {
+                callOld("LogStore", "clear", new Class<?>[0], new Object[0]);
+                toast("日志已清空");
+                showTab(2);
+            }
+        });
+        divider(body);
+        String guide = strOld("BrandGuide", "wirelessAdbSteps", new Class<?>[0], new Object[0])
+                + "\n\n【" + strOld("BrandGuide", "brandTitle", new Class<?>[0], new Object[0]) + "】\n"
+                + strOld("BrandGuide", "steps", new Class<?>[0], new Object[0])
+                + "\n\n" + strOld("BrandGuide", "capabilityText",
+                        new Class<?>[]{Context.class}, new Object[]{this});
+        body.addView(text(guide, 13, MUTED, false));
+    }
+
+    // ================= 管理员密码（设置页直接入口） =================
+
+    private boolean passwordDialogShowing;
+
+    private boolean isUnlocked() { return boolOld("LockManager", "isUnlocked"); }
+
+    private long unlockRemainingMs() {
+        Object v = callOld("LockManager", "unlockRemainingMs", new Class<?>[0], new Object[0]);
+        return v instanceof Number ? ((Number) v).longValue() : 0;
+    }
+
+    private long lockoutRemainingMs() {
+        Object v = callOld("LockManager", "lockoutRemainingMs",
+                new Class<?>[]{Context.class}, new Object[]{this});
+        return v instanceof Number ? ((Number) v).longValue() : 0;
+    }
+
+    /** 首次自设管理员密码（公开版无预置/超级密码）。 */
+    private void showSetPasswordDialog() {
+        if (passwordDialogShowing || isFinishing()) return;
+        passwordDialogShowing = true;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(8), dp(20), 0);
+        box.addView(text("无预置密码，请自己设置（至少 6 位），只存本机，忘了只能清数据重设。", 14, MUTED, false));
+        final EditText edit1 = new EditText(this);
+        edit1.setHint("设置管理员密码");
+        edit1.setSingleLine(true);
+        edit1.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        box.addView(edit1);
+        final EditText edit2 = new EditText(this);
+        edit2.setHint("再输入一次确认");
+        edit2.setSingleLine(true);
+        edit2.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        box.addView(edit2);
+        final TextView status = text("", 14, BAD, false);
+        box.addView(status);
+        final AlertDialog dialog = new AlertDialog.Builder(this).setTitle("自设管理员密码")
+                .setView(box)
+                .setPositiveButton("设置并解锁", null)
+                .setNegativeButton("取消", null)
+                .setOnDismissListener(new DialogInterface.OnDismissListener() {
+                    public void onDismiss(DialogInterface d) { passwordDialogShowing = false; }
+                }).create();
+        dialog.setOnShowListener(new DialogInterface.OnShowListener() {
+            public void onShow(DialogInterface d) {
+                final Button ok = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+                ok.setOnClickListener(new View.OnClickListener() {
+                    public void onClick(View v) {
+                        String a = edit1.getText().toString();
+                        String b = edit2.getText().toString();
+                        if (a.length() < 6) {
+                            status.setText("密码至少 6 位");
+                            return;
+                        }
+                        if (!a.equals(b)) {
+                            status.setText("两次输入不一致");
+                            return;
+                        }
+                        ok.setEnabled(false);
+                        status.setText("保存中…");
+                        final char[] pw = a.toCharArray();
+                        edit1.setText("");
+                        edit2.setText("");
+                        new Thread(new Runnable() {
+                            public void run() {
+                                final Object result = callOld("LockManager", "setPassword",
+                                        new Class<?>[]{Context.class, char[].class},
+                                        new Object[]{NextHomeActivity.this, pw});
+                                handler.post(new Runnable() {
+                                    public void run() {
+                                        if (isFinishing()) return;
+                                        if (Boolean.TRUE.equals(result)) {
+                                            dialog.dismiss();
+                                            toast("管理员密码已设置，已解锁");
+                                            showTab(2);
+                                        } else {
+                                            ok.setEnabled(true);
+                                            status.setText("设置失败（可能已设过），请重试或用已设密码解锁");
+                                        }
+                                    }
+                                });
+                            }
+                        }, "lock-set").start();
+                    }
+                });
+            }
+        });
+        dialog.show();
+    }
+
+    private void showPasswordDialog() {
+        if (passwordDialogShowing || isUnlocked() || isFinishing()) return;
+        boolean pwSet = Boolean.TRUE.equals(callOld("LockManager", "hasPassword",
+                new Class<?>[]{Context.class}, new Object[]{this}));
+        if (!pwSet) {
+            showSetPasswordDialog();
+            return;
+        }
+        passwordDialogShowing = true;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(8), dp(20), 0);
+        TextView warn = text("输错多次将暂时锁定", 14, BAD, true);
+        box.addView(warn);
+        final EditText edit = new EditText(this);
+        edit.setHint("管理员密码");
+        edit.setSingleLine(true);
+        edit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        box.addView(edit);
+        final TextView status = text("", 14, MUTED, false);
+        box.addView(status);
+        long lockout = lockoutRemainingMs();
+        if (lockout > 0) status.setText("已锁定，" + ((lockout + 999) / 1000) + " 秒后重试");
+        final AlertDialog dialog = new AlertDialog.Builder(this).setTitle("管理员校验")
+                .setView(box)
+                .setPositiveButton("确定", null)
+                .setNegativeButton("取消", null)
+                .setOnDismissListener(new DialogInterface.OnDismissListener() {
+                    public void onDismiss(DialogInterface d) { passwordDialogShowing = false; }
+                }).create();
+        dialog.setOnShowListener(new DialogInterface.OnShowListener() {
+            public void onShow(DialogInterface d) {
+                final Button ok = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+                ok.setOnClickListener(new View.OnClickListener() {
+                    public void onClick(View v) {
+                        long lo = lockoutRemainingMs();
+                        if (lo > 0) {
+                            status.setText("已锁定，" + ((lo + 999) / 1000) + " 秒后重试");
+                            return;
+                        }
+                        int len = edit.getText().length();
+                        final char[] pw = new char[len];
+                        edit.getText().getChars(0, len, pw, 0);
+                        edit.setText("");
+                        ok.setEnabled(false);
+                        status.setText("校验中…");
+                        new Thread(new Runnable() {
+                            public void run() {
+                                final Object result = callOld("LockManager", "verify",
+                                        new Class<?>[]{Context.class, char[].class},
+                                        new Object[]{NextHomeActivity.this, pw});
+                                handler.post(new Runnable() {
+                                    public void run() {
+                                        if (isFinishing()) return;
+                                        if ("OK".equals(String.valueOf(result))) {
+                                            dialog.dismiss();
+                                            toast("已解锁");
+                                            showTab(2);
+                                            return;
+                                        }
+                                        ok.setEnabled(true);
+                                        long lo2 = lockoutRemainingMs();
+                                        if ("LOCKED_OUT".equals(String.valueOf(result))) {
+                                            status.setText("已锁定，" + ((lo2 + 999) / 1000) + " 秒后重试");
+                                        } else {
+                                            status.setText("密码错误"
+                                                    + (lo2 > 0 ? "，已锁定 " + ((lo2 + 999) / 1000) + " 秒" : ""));
+                                        }
+                                    }
+                                });
+                            }
+                        }, "lock-verify").start();
+                    }
+                });
+            }
+        });
+        dialog.show();
+    }
+
+    // ================= 一键部署（原流程） =================
+
+    private String stepName(int i) {
+        try {
+            String[] names = (String[]) Class.forName("com.jj.museagent.Perms")
+                    .getField("STEP_NAMES").get(null);
+            if (i >= 0 && i < names.length) return names[i];
+        } catch (Throwable ignored) {}
+        return "权限" + i;
+    }
+
+    private boolean permGranted(int i) {
+        // 0.6.9：有 Root 时无线调试不再必需（Root 通道替代 ADB），
+        // 且虚拟机 settings 读数与系统不一致时以 Root 为准显示已开启。
+        if (i == 2 && boolOld("Perms", "rootGranted")) return true;
+        return Boolean.TRUE.equals(callOld("Perms", "granted",
+                new Class<?>[]{Context.class, int.class}, new Object[]{this, i}));
+    }
+
+    private boolean permNotApplicable(int i) {
+        return Boolean.TRUE.equals(callOld("Perms", "notApplicable",
+                new Class<?>[]{int.class}, new Object[]{i}));
+    }
+
+    private boolean hasHighChannel() {
+        return boolOld("ShizukuShell", "isAuthorized") || boolOld("Perms", "rootGranted");
+    }
+
+    private void startDeploy() {
+        deployActive = true;
+        autoGrantTried = false;
+        expectingReturn = false;
+        deployWaitingShizuku = false;
+        deployDecisionShowing = false;
+        java.util.Arrays.fill(deploySkipped, false);
+        deployStep = 0;
+        logOld("deploy", "一键部署开始（按权限高低）：Root→系统级(Shizuku/Stellar)→无线调试→无障碍→小权限自动获取");
+        Prefs.setServiceEnabled(this, true);
+        AgentService.start(this);
+        showTab(2);
+        advanceDeploy();
+    }
+
+    private void advanceDeploy() {
+        if (!deployActive || deployDecisionShowing) return;
+        if (!autoGrantTried && deployStep >= 2 && hasHighChannel()) {
+            autoGrantTried = true;
+            logOld("deploy", "已拿到高权限通道，系统级自动全开…");
+            new Thread(new Runnable() {
+                public void run() {
+                    callOld("Perms", "autoGrantSmall",
+                            new Class<?>[]{Context.class}, new Object[]{NextHomeActivity.this});
+                    handler.post(new Runnable() {
+                        public void run() { advanceDeploy(); }
+                    });
+                }
+            }, "autogrant").start();
+            return;
+        }
+        while (deployStep < 13 && (deploySkipped[deployStep]
+                || permGranted(deployStep) || permNotApplicable(deployStep))) {
+            logOld("deploy", "步骤 " + (deployStep + 1) + "/13 " + stepName(deployStep)
+                    + (deploySkipped[deployStep] ? " 已明确跳过" : " 已开启/不适用，跳过"));
+            deployStep++;
+        }
+        if (deployStep >= 13) {
+            deployActive = false;
+            StringBuilder missing = new StringBuilder();
+            StringBuilder skipped = new StringBuilder();
+            for (int i = 0; i < 13; i++) {
+                if (!permGranted(i) && !permNotApplicable(i)) {
+                    (deploySkipped[i] ? skipped : missing).append(stepName(i)).append(' ');
+                }
+            }
+            String msg = (missing.length() == 0 && skipped.length() == 0
+                    ? "一键部署完成：全部权限已开启"
+                    : "一键部署走完，仍未开启: " + missing
+                            + (skipped.length() > 0 ? "已明确跳过: " + skipped : "")
+                            + "（点对应行可重开）")
+                    + "；" + (boolOld("ShizukuShell", "isAuthorized") ? "系统级已就绪"
+                            : "系统级未就绪（" + strOld("ShizukuShell", "stateText",
+                                    new Class<?>[]{Context.class}, new Object[]{this}) + "）");
+            logOld("deploy", msg);
+            toast(msg);
+            AgentService.start(this);
+            showTab(2);
+            if (!boolOld("LockManager", "isAdminActive",
+                    new Class<?>[]{Context.class}, new Object[]{this})) {
+                try {
+                    startActivity((Intent) callOld("LockManager", "requestAdminIntent",
+                            new Class<?>[]{Context.class}, new Object[]{this}));
+                } catch (Exception e) { logOld("deploy", "管理员激活页打开失败: " + e); }
+            }
+            return;
+        }
+        logOld("deploy", "步骤 " + (deployStep + 1) + "/13 申请 " + stepName(deployStep));
+        openStep(deployStep, true);
+    }
+
+    private void showDeployDecision(final int i, String reason) {
+        if (!deployActive || deployDecisionShowing || isFinishing()) return;
+        deployDecisionShowing = true;
+        deployStep = i;
+        new AlertDialog.Builder(this).setTitle(stepName(i) + " 未开启")
+                .setMessage(reason + "\n一键部署不会自动跳过这一步：重试开启、明确跳过此步，或停止部署。")
+                .setPositiveButton("重试", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        deployDecisionShowing = false;
+                        openStep(i, true);
+                    }
+                })
+                .setNeutralButton("跳过此步", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        deployDecisionShowing = false;
+                        deploySkipped[i] = true;
+                        deployStep = i + 1;
+                        handler.postDelayed(new Runnable() {
+                            public void run() { advanceDeploy(); }
+                        }, 300);
+                    }
+                })
+                .setNegativeButton("停止部署", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { stopDeploy("选择停止"); }
+                })
+                .setOnCancelListener(new DialogInterface.OnCancelListener() {
+                    public void onCancel(DialogInterface d) { stopDeploy("取消选择"); }
+                }).show();
+    }
+
+    private void stopDeploy(String reason) {
+        deployDecisionShowing = false;
+        deployActive = false;
+        expectingReturn = false;
+        deployWaitingShizuku = false;
+        logOld("deploy", "一键部署已停止（" + reason + "）");
+        toast("一键部署已停止，可稍后重新点一键部署");
+        showTab(2);
+    }
+
+    private void openStep(final int i, final boolean inDeploy) {
+        if (i == 0) {
+            new Thread(new Runnable() {
+                public void run() {
+                    final boolean rootOk = boolOld("Perms", "rootGranted");
+                    final boolean rootAvail = boolOld("Perms", "rootAvailable");
+                    handler.post(new Runnable() {
+                        public void run() {
+                            if (!inDeploy) {
+                                if (!rootOk) openRootGuide();
+                                return;
+                            }
+                            if (rootOk || !rootAvail) {
+                                deployStep = 1;
+                                advanceDeploy();
+                            } else {
+                                showDeployDecision(0, "检测到 su 但未授权 Root。");
+                            }
+                        }
+                    });
+                }
+            }, "root-check").start();
+            return;
+        }
+        if (i == 1) { openShizukuStep(inDeploy); return; }
+        if (Boolean.TRUE.equals(callOld("Perms", "isRuntimeStep",
+                new Class<?>[]{int.class}, new Object[]{i}))) {
+            String[] perms = (String[]) callOld("Perms", "runtimePermissions",
+                    new Class<?>[]{int.class}, new Object[]{i});
+            if (perms != null) requestPermissions(perms, i + 100);
+            return;
+        }
+        Intent intent = (Intent) callOld("Perms", "settingsIntent",
+                new Class<?>[]{Context.class, int.class}, new Object[]{this, i});
+        if (intent == null) {
+            if (inDeploy) showDeployDecision(i, "这一步没有可打开的设置页入口。");
+            else toast(stepName(i) + " 没有可打开的设置页入口");
+            return;
+        }
+        if (inDeploy) expectingReturn = true;
+        try {
+            startActivity(intent);
+        } catch (Exception e) {
+            try {
+                startActivity((Intent) callOld("Perms", "fallbackIntent",
+                        new Class<?>[]{Context.class, int.class}, new Object[]{this, i}));
+            } catch (Exception e2) {
+                toast(stepName(i) + " 设置页打不开，请手动到系统设置里开");
+                if (inDeploy) {
+                    expectingReturn = false;
+                    handler.postDelayed(new Runnable() {
+                        public void run() {
+                            showDeployDecision(i, "设置页和兜底页都打不开，请手动到系统设置里开。");
+                        }
+                    }, 300);
+                }
+            }
+        }
+    }
+
+    private void openRootGuide() {
+        String[] pkgs = {"com.topjohnwu.magisk", "me.weishu.kernelsu",
+                "me.bmax.apatch", "io.github.huskydg.magisk"};
+        for (String pkg : pkgs) {
+            Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
+            if (launch != null) {
+                try { startActivity(launch); return; } catch (Exception ignored) {}
+            }
+        }
+        toast(boolOld("Perms", "rootAvailable")
+                ? "检测到 su 未授权，请在 Root 管理器里给 Muse 助手授权"
+                : "本机无 Root（不适用），走系统级授权即可");
+    }
+
+    private String requestPrivPermission() {
+        return strOld("ShizukuShell", "requestPermission",
+                new Class<?>[]{Context.class}, new Object[]{this});
+    }
+
+    private boolean openPrivApp(String name, String pkg, String url) {
+        Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
+        if (launch != null) {
+            try { startActivity(launch); return true; } catch (Exception ignored) {}
+        }
+        return false;
+    }
+
+    private void openShizukuStep(boolean inDeploy) {
+        String state = String.valueOf(callOld("ShizukuShell", "state",
+                new Class<?>[]{Context.class}, new Object[]{this}));
+        logOld("deploy", "系统级授权步骤，当前状态: " + strOld("ShizukuShell", "stateText",
+                new Class<?>[]{Context.class}, new Object[]{this}));
+        if ("AUTHORIZED".equals(state)) {
+            if (inDeploy) { deployStep++; advanceDeploy(); }
+            else toast("系统级已授权");
+        } else if ("NOT_INSTALLED".equals(state)) {
+            toast("系统级未就绪：先装 Stellar（优先），装完回来再点一键部署");
+            if (inDeploy) expectingReturn = true;
+            try { startActivity(new Intent(Intent.ACTION_VIEW,
+                    Uri.parse("https://github.com/roro2239/Stellar/releases"))); }
+            catch (Exception ignored) {}
+        } else if ("NOT_RUNNING".equals(state)) {
+            toast("系统级未就绪：打开 Stellar/Shizuku 先启动服务，启动后回来继续一键部署授权");
+            if (inDeploy) expectingReturn = true;
+            if (!openPrivApp("Stellar", "roro.stellar.manager",
+                    "https://github.com/roro2239/Stellar/releases")) {
+                openPrivApp("Shizuku", "moe.shizuku.privileged.api",
+                        "https://github.com/RikkaApps/Shizuku/releases");
+            }
+        } else {
+            String r = requestPrivPermission();
+            toast(r);
+            logOld("deploy", r);
+            if (inDeploy) {
+                deployWaitingShizuku = true;
+                handler.postDelayed(new Runnable() {
+                    public void run() { if (deployWaitingShizuku) maybeAdvanceShizuku(true); }
+                }, 60000);
+            }
+        }
+    }
+
+    private synchronized void maybeAdvanceShizuku(boolean timeout) {
+        if (!deployActive || !deployWaitingShizuku) return;
+        if (boolOld("ShizukuShell", "isAuthorized")) {
+            deployWaitingShizuku = false;
+            deployStep = 2;
+            handler.postDelayed(new Runnable() {
+                public void run() { advanceDeploy(); }
+            }, 300);
+        } else if (timeout) {
+            deployWaitingShizuku = false;
+            handler.postDelayed(new Runnable() {
+                public void run() { showDeployDecision(1, "等系统级授权超时，仍未授权。"); }
+            }, 300);
+        }
+    }
+
+    // ================= 旧类反射小工具 =================
+
+    private Object callOld(String cls, String method, Class<?>[] sig, Object[] args) {
+        try {
+            Class<?> c = Class.forName("com.jj.museagent." + cls);
+            Method m = c.getMethod(method, sig);
+            return m.invoke(null, args);
+        } catch (Throwable e) {
+            logOld("ui", cls + "." + method + " 调用失败: " + e);
+            return null;
+        }
+    }
+
+    private boolean boolOld(String cls, String method) {
+        return Boolean.TRUE.equals(callOld(cls, method, new Class<?>[0], new Object[0]));
+    }
+
+    private boolean boolOld(String cls, String method, Class<?>[] sig, Object[] args) {
+        return Boolean.TRUE.equals(callOld(cls, method, sig, args));
+    }
+
+    private String strOld(String cls, String method, Class<?>[] sig, Object[] args) {
+        Object v = callOld(cls, method, sig, args);
+        return v == null ? "" : String.valueOf(v);
+    }
+
+    private void logOld(String tag, String msg) {
+        try {
+            Class.forName("com.jj.museagent.LogStore")
+                    .getMethod("log", String.class, String.class).invoke(null, tag, msg);
+        } catch (Throwable ignored) {}
+    }
+
+    private void confirm(String title, String msg, String okLabel, final Runnable ok) {
+        new AlertDialog.Builder(this).setTitle(title).setMessage(msg)
+                .setPositiveButton(okLabel, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { ok.run(); }
+                })
+                .setNegativeButton("取消", null).show();
+    }
+
+    private void copyText(String label, String text) {
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText(label, text));
+    }
+
+
+    private boolean notificationListenerEnabled() {
+        try {
+            String flat = Settings.Secure.getString(getContentResolver(),
+                    "enabled_notification_listeners");
+            return flat != null && flat.contains(getPackageName());
+        } catch (Exception e) { return false; }
+    }
+
+    // ================= 脚本策略（反射契约 + 本地回退） =================
+
+    private String getScriptPolicy() {
+        String v = (String) callPolicy("getPolicy", new Class<?>[]{Context.class},
+                new Object[]{this});
+        if (v != null) return v;
+        return getSharedPreferences(POLICY_PREFS, MODE_PRIVATE)
+                .getString(POLICY_KEY, POLICY_ASK);
+    }
+
+    private void setScriptPolicy(String val) {
+        // 本地先落一份，保证 ScriptPolicy 未就绪时界面与后续实现读到同一值
+        getSharedPreferences(POLICY_PREFS, MODE_PRIVATE).edit()
+                .putString(POLICY_KEY, val).commit();
+        callPolicy("setPolicy", new Class<?>[]{Context.class, String.class},
+                new Object[]{this, val});
+    }
+
+    private JSONArray listPendingScripts() {
+        JSONArray out = new JSONArray();
+        java.util.HashSet<String> seen = new java.util.HashSet<String>();
+        // 主来源：NextFeatures 待批准区 files/scripts-pending/<name>.sh(+.desc)
+        try {
+            File dir = new File(getFilesDir(), "scripts-pending");
+            File[] files = dir.listFiles();
+            if (files != null) {
+                java.util.Arrays.sort(files);
+                for (File f : files) {
+                    if (!f.isFile() || !f.getName().endsWith(".sh")) continue;
+                    String name = f.getName().substring(0, f.getName().length() - 3);
+                    JSONObject item = new JSONObject();
+                    item.put("id", name);
+                    item.put("title", name);
+                    item.put("source", "待批准区");
+                    item.put("ts", f.lastModified());
+                    File desc = new File(dir, name + ".desc");
+                    if (desc.isFile()) item.put("description", readText(desc, 200));
+                    item.put("script", readText(f, 2000));
+                    out.put(item);
+                    seen.add(name);
+                }
+            }
+        } catch (Exception ignored) {}
+        // 补充来源：ScriptPolicy / ScriptStore 队列（同名去重）
+        JSONArray extra = null;
+        Object v = callPolicy("listPending", new Class<?>[]{Context.class},
+                new Object[]{this});
+        if (v instanceof JSONArray) extra = (JSONArray) v;
+        if (extra == null) extra = ScriptStore.readPending(this);
+        for (int i = 0; i < extra.length(); i++) {
+            JSONObject item = extra.optJSONObject(i);
+            if (item == null) continue;
+            String id = item.optString("id", "");
+            if (seen.contains(id)) continue;
+            out.put(item);
+        }
+        return out;
+    }
+
+    private String readText(File f, int max) {
+        try {
+            byte[] buf = new byte[(int) Math.min(f.length(), max * 2L)];
+            FileInputStream in = new FileInputStream(f);
+            int off = 0, n;
+            while (off < buf.length && (n = in.read(buf, off, buf.length - off)) > 0) off += n;
+            in.close();
+            String s = new String(buf, 0, off, StandardCharsets.UTF_8);
+            return s.length() > max ? s.substring(0, max) + "…" : s;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private boolean decideScript(String id, boolean approve) {
+        // 待批准区脚本走 NextFeatures.script_approve（批准移入 scripts/，拒绝删除）
+        File pending = new File(new File(getFilesDir(), "scripts-pending"), id + ".sh");
+        if (pending.isFile()) {
+            try {
+                Class<?> c = Class.forName("com.jj.museagent.next.NextFeatures");
+                Method m = c.getMethod("call", Context.class, String.class, JSONObject.class);
+                JSONObject args = new JSONObject().put("name", id).put("approve", approve);
+                String r = (String) m.invoke(null, this, "script_approve", args);
+                if (r != null && new JSONObject(r).optBoolean("ok", false)) return true;
+            } catch (Throwable ignored) {}
+            // 回退：手动移动/删除
+            try {
+                File desc = new File(pending.getParentFile(), id + ".desc");
+                if (!approve) {
+                    return pending.delete() && (!desc.exists() || desc.delete());
+                }
+                File scripts = new File(getFilesDir(), "scripts");
+                if (!scripts.exists()) scripts.mkdirs();
+                String script = readText(pending, 1024 * 1024);
+                java.io.FileOutputStream out = new java.io.FileOutputStream(
+                        new File(scripts, id + ".sh"));
+                out.write(script.getBytes(StandardCharsets.UTF_8));
+                out.close();
+                pending.delete();
+                if (desc.isFile()) {
+                    java.io.FileOutputStream dout = new java.io.FileOutputStream(
+                            new File(scripts, id + ".desc"));
+                    dout.write(readText(desc, 100000).getBytes(StandardCharsets.UTF_8));
+                    dout.close();
+                    desc.delete();
+                }
+                return true;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+        Object v = callPolicy(approve ? "approve" : "reject",
+                new Class<?>[]{Context.class, String.class}, new Object[]{this, id});
+        if (v instanceof Boolean) return (Boolean) v;
+        return ScriptStore.decide(this, id, approve);
+    }
+
+    /** 反射调 com.jj.museagent.next.ScriptPolicy；类/方法不存在返回 null 走回退。 */
+    private Object callPolicy(String method, Class<?>[] sig, Object[] args) {
+        try {
+            Class<?> c = Class.forName("com.jj.museagent.next.ScriptPolicy");
+            Method m = c.getMethod(method, sig);
+            return m.invoke(null, args);
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    private String policyLabel(String v) {
+        if (POLICY_AUTO.equals(v)) return "自动保存";
+        if (POLICY_DENY.equals(v)) return "禁止保存";
+        return "每次询问";
+    }
+
+    // ================= 小工具 =================
+
+    private interface BoolCall { boolean get(); }
+
+    private boolean safeBool(BoolCall c) {
+        try { return c.get(); } catch (Throwable e) { return false; }
+    }
+
+    private String ago(long ts) {
+        long s = (System.currentTimeMillis() - ts) / 1000;
+        if (s < 5) return "刚刚";
+        if (s < 60) return s + " 秒前";
+        if (s < 3600) return (s / 60) + " 分钟前";
+        return (s / 3600) + " 小时前";
+    }
+
+    private int dp(int v) {
+        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    private LinearLayout.LayoutParams matchWrap() {
+        return new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+    }
+
+    private LinearLayout column() {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(16), dp(12), dp(16), dp(24));
+        return col;
+    }
+
+    private TextView text(String s, int sp, int color, boolean bold) {
+        TextView tv = new TextView(this);
+        tv.setText(s);
+        tv.setTextSize(sp);
+        tv.setTextColor(color);
+        if (bold) tv.setTypeface(null, Typeface.BOLD);
+        tv.setLineSpacing(0, 1.15f);
+        return tv;
+    }
+
+    private TextView sectionTitle(String s) {
+        TextView tv = text(s, 15, MUTED, true);
+        tv.setPadding(dp(2), dp(14), 0, dp(8));
+        return tv;
+    }
+
+    private LinearLayout card() {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setPadding(dp(16), dp(12), dp(16), dp(12));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(CARD);
+        bg.setCornerRadius(dp(14));
+        bg.setStroke(1, LINE);
+        c.setBackground(bg);
+        LinearLayout.LayoutParams lp = matchWrap();
+        lp.bottomMargin = dp(4);
+        c.setLayoutParams(lp);
+        return c;
+    }
+
+    private void divider(LinearLayout parent) {
+        View v = new View(this);
+        v.setBackgroundColor(LINE);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 1);
+        lp.topMargin = dp(8);
+        lp.bottomMargin = dp(8);
+        parent.addView(v, lp);
+    }
+
+    private void addRow(String label, String value, int dotColor) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.TOP);
+        row.setPadding(0, dp(5), 0, dp(5));
+        TextView dot = text("●", 11, dotColor, false);
+        dot.setPadding(0, dp(3), dp(8), 0);
+        row.addView(dot);
+        TextView lb = text(label, 15, INK, true);
+        lb.setMinWidth(dp(104));
+        row.addView(lb);
+        TextView val = text(value, 14, MUTED, false);
+        row.addView(val, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        statusRows.addView(row, matchWrap());
+    }
+
+    private Switch bigSwitch(LinearLayout parent, String title, String hint,
+                             Switch.OnCheckedChangeListener listener) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(8), 0, dp(8));
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.addView(text(title, 18, INK, true));
+        texts.addView(text(hint, 13, MUTED, false));
+        row.addView(texts, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Switch sw = new Switch(this);
+        sw.setScaleX(1.35f);
+        sw.setScaleY(1.35f);
+        sw.setOnCheckedChangeListener(listener);
+        row.addView(sw);
+        parent.addView(row, matchWrap());
+        return sw;
+    }
+
+    private Button plainButton(String label, View.OnClickListener listener) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setTextSize(15);
+        b.setAllCaps(false);
+        b.setTextColor(INK);
+        b.setGravity(Gravity.CENTER);
+        b.setBackgroundColor(0xFFEEF2F7);
+        b.setOnClickListener(listener);
+        LinearLayout.LayoutParams lp = matchWrap();
+        lp.topMargin = dp(6);
+        lp.bottomMargin = dp(2);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private void toast(String s) {
+        Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
+    }
+}
