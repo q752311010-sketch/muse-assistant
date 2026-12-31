@@ -197,9 +197,24 @@ public final class LockManager {
                     conn.setFixedLengthStreamingMode(holder[0].length);
                     OutputStream os = conn.getOutputStream();
                     os.write(holder[0]); os.close();
-                    int code = conn.getResponseCode();
-                    sp(context).edit().putString(K_AT_LAST_UPLOAD, "HTTP " + code).commit();
-                    LogStore.log("lock", "防盗照片已发用户绑定地址 HTTP " + code);
+                    int code;
+                    String detail = "";
+                    try {
+                        code = conn.getResponseCode();
+                        java.io.InputStream is = code >= 400
+                                ? conn.getErrorStream() : conn.getInputStream();
+                        if (is != null) {
+                            byte[] buf = new byte[4096];
+                            while (is.read(buf) != -1) { /* 读完响应，避免连接挂起 */ }
+                            is.close();
+                        }
+                    } catch (Exception e2) {
+                        code = -1;
+                        detail = ": " + e2;
+                    }
+                    sp(context).edit().putString(K_AT_LAST_UPLOAD,
+                            code > 0 ? "HTTP " + code : "服务器无响应" + detail).commit();
+                    LogStore.log("lock", "防盗照片已发用户绑定地址 HTTP " + code + detail);
                     conn.disconnect();
                 } catch (Exception e) {
                     try { sp(context).edit().putString(K_AT_LAST_UPLOAD, "失败: " + e).commit(); } catch (Exception ignored) {}
