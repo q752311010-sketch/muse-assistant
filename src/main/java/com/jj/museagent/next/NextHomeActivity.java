@@ -36,7 +36,6 @@ import com.jj.museagent.AgentNotificationListener;
 import com.jj.museagent.AgentService;
 import com.jj.museagent.Prefs;
 import com.jj.museagent.PluginManager;
-import com.jj.museagent.TailnetBridge;
 import com.jj.museagent.VirtualDisplayManager;
 
 import org.json.JSONArray;
@@ -399,8 +398,6 @@ public class NextHomeActivity extends Activity {
         boolean running = safeBool(new BoolCall() {
             public boolean get() { return AgentService.isRunning(); }
         });
-        TailnetBridge.Status st = null;
-        try { st = TailnetBridge.STATUS; } catch (Throwable ignored) {}
         SharedPreferences sp = Prefs.sp(ctx);
         boolean connOk = sp.getBoolean("conn_ok", false) && running;
         String connDetail = sp.getString("conn_detail", "");
@@ -423,9 +420,7 @@ public class NextHomeActivity extends Activity {
         statusRows.removeAllViews();
         addRow("服务", !svcOn ? "已暂停（远程控制关）" : (running ? "运行中" : "未运行"),
                 !svcOn ? WARN : (running ? OK : BAD));
-        addRow("组网", st != null && st.loggedIn()
-                        ? ("已登录" + (st.ip != null ? " · " + st.ip : "")) : "未登录",
-                st != null && st.loggedIn() ? OK : WARN);
+        addRow("连接", "局域网直连 · MCP", OK);
         addRow("中转", connOk ? ("已连接" + (connTime > 0 ? " · " + ago(connTime) : ""))
                         : "未连接", connOk ? OK : WARN);
         addRow("虚拟屏", vd, vdActive ? OK : MUTED);
@@ -444,7 +439,7 @@ public class NextHomeActivity extends Activity {
         catch (Exception ignored) {}
         statusLine.setText("版本 " + ver + " · " + (!svcOn ? "远程控制已暂停"
                 : running ? "服务运行中" : "服务未运行")
-                + (st != null && st.ip != null ? " · " + st.ip : ""));
+);
 
         suppressSwitch = true;
         if (remoteSwitch != null) remoteSwitch.setChecked(svcOn);
@@ -789,10 +784,7 @@ public class NextHomeActivity extends Activity {
     }
 
     private void fillConnection(LinearLayout body) {
-        TailnetBridge.Status st = null;
-        try { st = TailnetBridge.STATUS; } catch (Throwable ignored) {}
-        body.addView(text("组网：" + (st != null && st.loggedIn()
-                ? "已登录" + (st.ip != null ? " · " + st.ip : "") : "未登录")
+        body.addView(text("连接：局域网直连（同一 WiFi 用手机 IP:18766 调 MCP）"
                 + "\n中转：" + Prefs.baseUrl(this)
                 + "\n公网 MCP：" + (Prefs.publicEnabled(this)
                         ? "已开 · " + ("full".equals(Prefs.publicTier(this)) ? "全权" : "只读")
@@ -800,15 +792,6 @@ public class NextHomeActivity extends Activity {
                                 new Class<?>[]{Context.class}, new Object[]{this})
                         : "已关（首页开关）"), 14, MUTED, false));
 
-        rowBtn(body, "Tailscale 登录（浏览器授权）", new View.OnClickListener() {
-            public void onClick(View v) { startTailscaleLogin(); }
-        });
-        rowBtn(body, "Tailscale 退出登录", new View.OnClickListener() {
-            public void onClick(View v) {
-                callOld("TailnetBridge", "logout", new Class<?>[0], new Object[0]);
-                toast("已发送退出登录");
-            }
-        });
         divider(body);
 
         final String key = strOld("Prefs", "agentKey",
@@ -1028,49 +1011,20 @@ public class NextHomeActivity extends Activity {
                 .setNegativeButton("取消", null).show();
     }
 
-    private void startTailscaleLogin() {
-        if (!Prefs.serviceEnabled(this)) Prefs.setServiceEnabled(this, true);
-        if (!AgentService.isRunning()) AgentService.start(this);
-        callOld("TailnetBridge", "login", new Class<?>[0], new Object[0]);
-        TailnetBridge.Status st = null;
-        try { st = TailnetBridge.STATUS; } catch (Throwable ignored) {}
-        String url = st == null ? null : st.authUrl;
-        if (url != null) {
-            try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); return; }
-            catch (Exception ignored) {}
-        }
-        toast("登录链接还没生成，等几秒再点");
-        handler.postDelayed(new Runnable() {
-            public void run() {
-                callOld("TailnetBridge", "login", new Class<?>[0], new Object[0]);
-                try {
-                    String u = TailnetBridge.STATUS.authUrl;
-                    if (u != null) startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(u)));
-                } catch (Throwable ignored) {}
-            }
-        }, 3000);
-    }
-
     private void copyJoinMessage() {
-        TailnetBridge.Status st = null;
-        try { st = TailnetBridge.STATUS; } catch (Throwable ignored) {}
         String device = strOld("DeviceInfo", "text",
                 new Class<?>[]{Context.class}, new Object[]{this});
         String msg = "【Muse Agent 接入消息】\n名称: " + Build.MANUFACTURER + " " + Build.MODEL
                 + "\n运行位置: 这台设备\n" + device
-                + "\n连接方式: Tailscale 直连优先，中转备用"
-                + "\nTailscale 地址: " + (st != null && st.ip != null
-                        ? "http://" + st.ip + ":18766" : "未登录（先在应用里点 Tailscale 登录）")
-                + (st != null && st.dnsName != null
-                        ? "\nTailscale 域名: http://" + st.dnsName + ":18766" : "")
+                + "\n连接方式: 局域网直连（同一 WiFi 用手机局域网 IP:18766），中转备用"
                 + "\n直连接口: GET /ping、GET /status、POST /task（body {action,cmd}）"
                 + "\n【本地智能体调用本软件】\n本地令牌: " + strOld("Prefs", "localToken",
                         new Class<?>[]{Context.class}, new Object[]{this})
                 + "\n本地 HTTP: POST http://127.0.0.1:18766/local/task，header x-local-token: <本地令牌>"
                 + "\n本地开关: " + (boolOld("Prefs", "localApiEnabled",
                         new Class<?>[]{Context.class}, new Object[]{this}) ? "开" : "关（先在应用里打开）")
-                + "\n【公网 MCP】" + ((!Prefs.publicEnabled(this) || st == null || st.dnsName == null)
-                        ? "未开启" : "https://" + st.dnsName + "/mcp")
+                + "\n【MCP】" + (!Prefs.publicEnabled(this)
+                        ? "未开启" : "http://<手机局域网IP>:18766/mcp")
                 + "，档位 " + Prefs.publicTier(this)
                 + "，配对码 " + strOld("Prefs", "pairingCode",
                         new Class<?>[]{Context.class}, new Object[]{this})
