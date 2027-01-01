@@ -89,10 +89,20 @@ public final class BrowserModule {
     static volatile int progressPct = -1;
     static volatile String stateText = "";
 
-    /** 引擎是否已在本包内（装了带浏览器完整包）。 */
+    /** 引擎是否可用：本包内引擎，或独立浏览器核心模块已装。 */
     public static boolean enginePresent() {
         try {
             Class.forName("com.cefrium.Cefrium");
+            return true;
+        } catch (Throwable t) {
+            return appCtx != null && moduleInstalled(appCtx);
+        }
+    }
+
+    /** 独立浏览器核心模块 com.jj.musebrowser 是否已装。 */
+    public static boolean moduleInstalled(Context ctx) {
+        try {
+            ctx.getPackageManager().getPackageInfo("com.jj.musebrowser", 0);
             return true;
         } catch (Throwable t) {
             return false;
@@ -130,19 +140,34 @@ public final class BrowserModule {
             Toast.makeText(act, "正在下载，别重复点", Toast.LENGTH_SHORT).show();
             return;
         }
-        long mb = FALLBACK_SIZE > 0 ? FALLBACK_SIZE / 1024 / 1024 : 181;
-        new AlertDialog.Builder(act)
-                .setTitle("下载浏览器模块")
-                .setMessage("约 " + mb + "M，下载后校验并覆盖安装（同签名，数据保留）。"
-                        + "断线会自动续传重试。建议连 WiFi。")
-                .setPositiveButton("下载", new DialogInterface.OnClickListener() {
-                    public void onClick(DialogInterface d, int w) {
-                        startDownload(act, refresh);
-                    }
-                })
-                .setNegativeButton("取消", null)
-                .show();
+        // 直接下载使用，不再弹确认（JJ 2027-01-01）
+        Toast.makeText(act, "开始下载浏览器模块，装好自动可用", Toast.LENGTH_SHORT).show();
+        startDownload(act, refresh);
     }
+
+    /**
+     * 助手需要浏览器时直接下载使用（JJ 2027-01-01）：引擎不在就后台自动
+     * 下载分片、校验、系统级静默覆盖安装，不用用户点按钮/确认。
+     * 返回状态说明；装完进程重启后引擎即在，调用方稍后重试 browser_open。
+     */
+    public static String ensureForUse(Context ctx) {
+        appCtx = ctx.getApplicationContext();
+        if (enginePresent()) return "engine_present";
+        if (Build.VERSION.SDK_INT < 29) {
+            return "unsupported_sdk_" + Build.VERSION.SDK_INT
+                    + "（完整 Chromium 需 API>=29，不回退 WebView）";
+        }
+        if (downloading) {
+            return "downloading " + Math.max(0, progressPct) + "% " + stateText;
+        }
+        startDownload(null, null);
+        return "auto_download_started（浏览器核心模块后台下载中，校验后静默安装，"
+                + "装好重试 browser_open 即合并调用；进度看 browser_status）";
+    }
+
+    public static boolean isDownloading() { return downloading; }
+    public static int downloadProgress() { return progressPct; }
+    public static String downloadState() { return stateText; }
 
     /** 复制下载直链到剪贴板，粘贴到外部下载器下载。updates.json 优先。 */
     public static void copyDownloadLink(final Activity act) {
@@ -267,7 +292,7 @@ public final class BrowserModule {
         progressPct = -1;
         stateText = "";
         if (refresh != null) refresh.run();
-        final Context app = act.getApplicationContext();
+        final Context app = act != null ? act.getApplicationContext() : appCtx;
         new Thread(new Runnable() {
             public void run() {
                 try {
@@ -293,19 +318,30 @@ public final class BrowserModule {
                             throw new Exception("MD5 校验失败，已删除，点按钮重下");
                         }
                     }
-                    downloading = false;
                     progressPct = 100;
-                    stateText = "已下载校验通过，正在调安装器";
+                    stateText = "已下载校验通过，正在静默覆盖安装";
                     postRefresh(refresh);
-                    MAIN.post(new Runnable() {
-                        public void run() { promptInstall(act, apk); }
-                    });
+                    String silent = silentInstall(app, apk);
+                    downloading = false;
+                    if (silent != null && silent.contains("Success")) {
+                        stateText = "浏览器核心模块已静默安装，助手可直接调用";
+                        postRefresh(refresh);
+                        return;
+                    }
+                    stateText = "静默安装未成（" + silent + "），"
+                            + (act != null ? "改调系统安装器" : "打开助手设置页点浏览器模块安装");
+                    postRefresh(refresh);
+                    if (act != null) {
+                        MAIN.post(new Runnable() {
+                            public void run() { promptInstall(act, apk); }
+                        });
+                    }
                 } catch (final Throwable e) {
                     downloading = false;
                     progressPct = -1;
                     stateText = "下载失败：" + e.getMessage() + "（点按钮续传重试）";
                     postRefresh(refresh);
-                    MAIN.post(new Runnable() {
+                    if (act != null) MAIN.post(new Runnable() {
                         public void run() {
                             Toast.makeText(act, "浏览器模块下载失败：" + e.getMessage(),
                                     Toast.LENGTH_LONG).show();
@@ -344,7 +380,8 @@ public final class BrowserModule {
         br.close();
         c.disconnect();
         JSONObject root = new JSONObject(sb.toString());
-        return root.optJSONObject("muse-agent-browser");
+        JSONObject m = root.optJSONObject("muse-browser-module");
+        return m != null ? m : root.optJSONObject("muse-agent-browser");
     }
 
     /** 镜像池：种子 + 远程 mirrors.json 补充（只取前 8 个试，失败换下一个）。 */
@@ -506,6 +543,26 @@ public final class BrowserModule {
         StringBuilder sb = new StringBuilder();
         for (byte b : md.digest()) sb.append(String.format("%02x", b & 0xff));
         return sb.toString();
+    }
+
+    /** 系统级 shell（uid=2000）静默覆盖安装；失败返回原因供回退安装器。 */
+    private static String silentInstall(Context app, File apk) {
+        try {
+            String path = apk.getCanonicalFile().getAbsolutePath();
+            JSONObject job = new JSONObject();
+            job.put("action", "shell");
+            job.put("cmd", "cp '" + path + "' /data/local/tmp/muse-browser.apk"
+                    + " && pm install -r -i com.android.shell"
+                    + " /data/local/tmp/muse-browser.apk; echo EXIT:$?");
+            Object out = com.jj.museagent.TaskExecutor.execute(
+                    app, "browser-auto-install-" + System.currentTimeMillis(),
+                    job.toString());
+            java.lang.reflect.Field f = out.getClass().getField("result");
+            Object r = f.get(out);
+            return r == null ? "" : String.valueOf(r);
+        } catch (Throwable e) {
+            return "silent_install_error:" + e.getMessage();
+        }
     }
 
     private static boolean canInstall(Activity act) {

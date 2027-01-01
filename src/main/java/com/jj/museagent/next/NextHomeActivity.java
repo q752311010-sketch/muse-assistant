@@ -1439,8 +1439,8 @@ public class NextHomeActivity extends Activity {
         if (manifests == null || manifests.length() == 0) {
             body.addView(text("暂无插件，可在下方粘贴第三方插件 zip 地址安装", 14, MUTED, false));
         } else {
-            // 一行一个插件（JJ 2027-01-01）：状态圆点+明显开关+一个图标按钮，
-            // 运行/修改/卸载收进图标菜单，不再四个按钮挤一行
+            // 一行一个插件（JJ 2027-01-01 定版）：只留开关，一个按钮管开/关；
+            // 无三角形运行、无三个点；点插件行进修改界面，删除在修改界面里
             body.addView(text("共 " + manifests.length() + " 个插件", 13, MUTED, false));
             for (int i = 0; i < manifests.length(); i++) {
                 JSONObject o = manifests.optJSONObject(i);
@@ -1465,25 +1465,11 @@ public class NextHomeActivity extends Activity {
                         enabled ? OK : MUTED, false));
                 r.addView(texts, new LinearLayout.LayoutParams(0,
                         ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                // 运行：干净三角图标
-                r.addView(iconBtn("▶", ACCENT, ACCENT_SOFT, new View.OnClickListener() {
-                    public void onClick(View v) { pluginAction(name, enabled, 0); }
-                }), iconLp());
-                // 修改+卸载合并一个 ⋯ 菜单按钮（JJ 2027-01-01）
-                r.addView(iconBtn("⋯", INK, BTN_BG, new View.OnClickListener() {
-                    public void onClick(View v) {
-                        new AlertDialog.Builder(NextHomeActivity.this)
-                                .setTitle(name)
-                                .setItems(new String[]{"修改插件", "卸载插件"},
-                                        new DialogInterface.OnClickListener() {
-                                            public void onClick(DialogInterface d, int w) {
-                                                pluginAction(name, enabled, w == 0 ? 2 : 3);
-                                            }
-                                        })
-                                .setNegativeButton("取消", null).show();
-                    }
-                }), iconLp());
-                // 开关：一个按钮两种状态，系统蓝色开关样式（JJ 2027-01-01）
+                // 点插件行进修改界面（开关自己消费点击，不触发整行）
+                r.setOnClickListener(new View.OnClickListener() {
+                    public void onClick(View v) { modifyPluginDialog(name); }
+                });
+                // 开关：一个按钮两种状态，紫色配白灰紫 UI（JJ 2027-01-01）
                 Switch sw = new Switch(this);
                 styleSwitch(sw);
                 sw.setChecked(enabled);
@@ -1620,11 +1606,38 @@ public class NextHomeActivity extends Activity {
                         new Class<?>[]{Context.class, String.class}, new Object[]{this, name}));
         script.setSingleLine(false);
         script.setMinLines(4);
-        new AlertDialog.Builder(this)
+        // 删除在修改界面里（JJ 2027-01-01）：点删除标记，再点保存整体删除
+        final boolean[] pendingDelete = {false};
+        final Button delBtn = btn();
+        delBtn.setText("删除此插件");
+        delBtn.setTextColor(BAD);
+        delBtn.setBackground(rounded(0xFFFDECEC, 14));
+        LinearLayout.LayoutParams delLp = matchWrap();
+        delLp.topMargin = dp(12);
+        delLp.bottomMargin = dp(4);
+        delBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                pendingDelete[0] = !pendingDelete[0];
+                delBtn.setText(pendingDelete[0]
+                        ? "已标记删除，点保存后整体删除（再点取消）" : "删除此插件");
+                delBtn.setTextColor(pendingDelete[0] ? Color.WHITE : BAD);
+                delBtn.setBackground(rounded(pendingDelete[0] ? BAD : 0xFFFDECEC, 14));
+            }
+        });
+        box.addView(delBtn, delLp);
+        box.setBackground(rounded(Color.WHITE, 14));
+        AlertDialog dlg = new AlertDialog.Builder(this)
                 .setTitle("修改插件 " + name + " v" + o.optString("version"))
                 .setView(box)
                 .setPositiveButton("保存", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
+                        if (pendingDelete[0]) {
+                            toast(strOld("PluginManager", "remove",
+                                    new Class<?>[]{Context.class, String.class},
+                                    new Object[]{NextHomeActivity.this, name}));
+                            showTab(2);
+                            return;
+                        }
                         try {
                             JSONObject arg = new JSONObject().put("name", name)
                                     .put("title", title.getText().toString())
@@ -1638,7 +1651,12 @@ public class NextHomeActivity extends Activity {
                         showTab(2);
                     }
                 })
-                .setNegativeButton("取消", null).show();
+                .setNegativeButton("取消", null).create();
+        dlg.show();
+        Button pos = dlg.getButton(DialogInterface.BUTTON_POSITIVE);
+        if (pos != null) pos.setTextColor(ACCENT);
+        Button neg = dlg.getButton(DialogInterface.BUTTON_NEGATIVE);
+        if (neg != null) neg.setTextColor(MUTED);
     }
 
     private EditText editField(LinearLayout parent, String hint, String value) {
@@ -2779,7 +2797,7 @@ public class NextHomeActivity extends Activity {
         sw.setThumbTintList(new android.content.res.ColorStateList(states,
                 new int[]{Color.WHITE, Color.WHITE}));
         sw.setTrackTintList(new android.content.res.ColorStateList(states,
-                new int[]{0xFF2F7CF6, 0xFFC9C9D1}));
+                new int[]{ACCENT, 0xFFC9C9D1}));
     }
 
     private Button plainButton(String label, View.OnClickListener listener) {

@@ -40,9 +40,15 @@ package com.jj.museagent.next;
  * 登录态：默认 profile 持久化（Cefrium 默认数据目录），多次 open 共享
  *   同一浏览器实例与 cookie；close_after=true 才关。
  */
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
+import android.content.ServiceConnection;
 import android.graphics.Bitmap;
+import android.os.Binder;
 import android.os.Build;
+import android.os.IBinder;
+import android.os.Parcel;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Base64;
@@ -81,12 +87,21 @@ public final class NextBrowser {
             o.put("sdk_int", Build.VERSION.SDK_INT);
             o.put("min_sdk_for_engine", 29);
             Class<?> c = loadCefrium();
-            o.put("engine_present", c != null);
+            o.put("engine_present", c != null || BrowserModule.moduleInstalled(ctx));
+            o.put("module_installed", BrowserModule.moduleInstalled(ctx));
+            if (c == null && BrowserModule.moduleInstalled(ctx)) {
+                String r = moduleCall(ctx, 1, "{}", 15000);
+                if (r != null) return r;
+            }
             if (c == null) {
                 o.put("ok", true);
                 o.put("initialized", false);
-                o.put("error", "engine_missing: Cefrium 引擎 dex 未合并进 APK"
-                        + "（完整 Chromium 未集成，不是 WebView 回退）");
+                o.put("auto_download_on_use", true);
+                o.put("module_downloading", BrowserModule.isDownloading());
+                o.put("module_progress_pct", BrowserModule.downloadProgress());
+                o.put("module_state", BrowserModule.downloadState());
+                o.put("error", "engine_missing: 浏览器模块未装，browser_open 时"
+                        + "助手自动下载校验并静默覆盖安装（不是 WebView 回退）");
                 return o.toString();
             }
             o.put("cefrium_version", String.valueOf(c.getField("VERSION").get(null)));
@@ -175,8 +190,18 @@ public final class NextBrowser {
 
             Class<?> cef = loadCefrium();
             if (cef == null) {
-                throw new IllegalStateException("engine_missing: Cefrium 引擎未合并进 APK，"
-                        + "完整 Chromium 浏览器不可用（未用 WebView 冒充）");
+                // 模块化（JJ 2027-01-01）：浏览器核心独立模块包，
+                // 已装就 IPC 合并调用；没装后台下载核心模块静默安装。
+                if (BrowserModule.moduleInstalled(ctx)) {
+                    String r = moduleCall(ctx, 2, args.toString(),
+                            timeoutMs + 30000);
+                    if (r != null) return r;
+                    throw new IllegalStateException(
+                            "browser_module_ipc_failed: 核心模块已装但调用无回");
+                }
+                String ensure = BrowserModule.ensureForUse(ctx);
+                throw new IllegalStateException("engine_missing_auto_install: "
+                        + ensure);
             }
             final Context app = ctx.getApplicationContext();
             final String fUrl = url;
@@ -294,6 +319,57 @@ public final class NextBrowser {
     }
 
     // -------------------------------------------------------------- 内部
+
+    /** 调独立浏览器核心模块 com.jj.musebrowser（Binder IPC）。 */
+    private static String moduleCall(Context ctx, final int what,
+                                     final String argsJson, long waitMs) {
+        final CountDownLatch bound = new CountDownLatch(1);
+        final AtomicReference<IBinder> remote = new AtomicReference<IBinder>();
+        ServiceConnection conn = new ServiceConnection() {
+            public void onServiceConnected(ComponentName n, IBinder b) {
+                remote.set(b); bound.countDown();
+            }
+            public void onServiceDisconnected(ComponentName n) {}
+        };
+        Intent i = new Intent("com.jj.musebrowser.BIND");
+        i.setPackage("com.jj.musebrowser");
+        boolean ok = false;
+        try {
+            ok = ctx.getApplicationContext().bindService(
+                    i, conn, Context.BIND_AUTO_CREATE);
+            if (!ok || !bound.await(10, TimeUnit.SECONDS)
+                    || remote.get() == null) return null;
+            final CountDownLatch done = new CountDownLatch(1);
+            final AtomicReference<String> result = new AtomicReference<String>();
+            Binder callback = new Binder() {
+                @Override protected boolean onTransact(int code, Parcel data,
+                                                       Parcel reply, int flags) {
+                    if (code == 1) {
+                        result.set(data.readString());
+                        done.countDown();
+                        return true;
+                    }
+                    return false;
+                }
+            };
+            Parcel p = Parcel.obtain();
+            try {
+                p.writeString(argsJson);
+                p.writeStrongBinder(callback);
+                remote.get().transact(what, p, null, IBinder.FLAG_ONEWAY);
+            } finally { p.recycle(); }
+            if (!done.await(waitMs, TimeUnit.MILLISECONDS)) return null;
+            return result.get();
+        } catch (Throwable e) {
+            lastError = String.valueOf(e);
+            return null;
+        } finally {
+            if (ok) {
+                try { ctx.getApplicationContext().unbindService(conn); }
+                catch (Throwable ignored) {}
+            }
+        }
+    }
 
     private static Class<?> loadCefrium() {
         if (cefriumCls != null) return cefriumCls;
