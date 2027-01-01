@@ -1,0 +1,39 @@
+name: Release v8.2.6
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/release-826.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download signed packages and verify
+        run: |
+          set -euo pipefail
+          mkdir -p dist parts
+          curl -fL --retry 3 -o dist/muse-agent-8.2.6-core.apk "https://muse.ai/files/1516159871570847/1659506455309595/3d616ofat7jc3dzhf3tdi0cw/muse-agent-8.2.6-core.apk"
+          curl -fL --retry 3 -o parts/part00 "https://muse.ai/files/1516159871570847/2994737690882153/j9cws25f6011wcbfxz7a93wn/muse-browser-module-1.0.0.apk.part00"
+          curl -fL --retry 3 -o parts/part01 "https://muse.ai/files/1516159871570847/1248312531188508/wxb08b6spj6ssynyz5jvv5mn/muse-browser-module-1.0.0.apk.part01"
+          curl -fL --retry 3 -o parts/part02 "https://muse.ai/files/1516159871570847/2197813131107941/2qivhl3wsyi5s77tc13ur0au/muse-browser-module-1.0.0.apk.part02"
+          curl -fL --retry 3 -o parts/part03 "https://muse.ai/files/1516159871570847/2988156664895793/zbp17alaq4q0pjxi5qvlg9ah/muse-browser-module-1.0.0.apk.part03"
+          cat parts/part00 parts/part01 parts/part02 parts/part03 > dist/muse-browser-module-1.0.0.apk
+          echo "ce657d2c752ec7450020e9654adc216c  dist/muse-agent-8.2.6-core.apk" | md5sum -c -
+          echo "8f0206221992b1b3da99d9dedb5f8bad  dist/muse-browser-module-1.0.0.apk" | md5sum -c -
+          ls -lh dist
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view v8.2.6 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload v8.2.6 --repo "$GITHUB_REPOSITORY" --clobber dist/muse-agent-8.2.6-core.apk dist/muse-browser-module-1.0.0.apk
+          else
+            gh release create v8.2.6 --repo "$GITHUB_REPOSITORY" --title "Muse 助手 8.2.6" --notes "8.2.6 core + browser module" dist/muse-agent-8.6-core.apk dist/muse-browser-module-1.0.0.apk || gh release create v8.2.6 --repo "$GITHUB_REPOSITORY" --title "Muse 助手 8.2.6" --notes "8.2.6" dist/muse-agent-8.2.6-core.apk dist/muse-browser-module-1.0.0.apk
+          fi
