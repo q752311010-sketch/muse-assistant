@@ -1,12 +1,12 @@
 # 构建管线
 
-脚本：`build/next-build.py`（副本 `~/workspace/apps/next-build.py`，改一处同步另一处）。
-基包默认 `~/workspace/apps/muse-agent-0.6.4.apk`，输出 `~/workspace/apps/muse-agent-0.6.6.apk`。
+脚本：`build/next-build.py`（副本 `<本地路径>`，改一处同步另一处）。
+基包默认 `<本地路径>`，输出 `<本地路径>`。
 只产包，不安装。
 
 ## 步骤
 
-1. **编译 classes2.dex**：工程 `src/main/java/**` + `~/workspace/apps/next-src/**`
+1. **编译 classes2.dex**：工程 `src/main/java/**` + `<本地路径>`
    （同名取 mtime 新者）+ MirrorUpdater 模板副本（`__PKG__`→com.jj.museagent）；
    必需类（Next/NextMcp/NextNotifyService/ScriptPolicy）缺失时用 `stubs/` 占位并明示。
    javac 8（`-encoding UTF-8` 必带，本机 locale 非 UTF-8）classpath =
@@ -33,11 +33,11 @@
 
 | 工具 | 默认路径 | 覆盖变量 |
 |---|---|---|
-| build-tools 14（d8/zipalign/apksigner/aapt） | ~/workspace/gh-accel/tools/android-14 | ANDROID_TOOLS |
-| JDK 17 | ~/workspace/gh-accel/tools/jdk-17.0.21.1+2 | JDK_HOME |
-| android.jar（API 34） | ~/workspace/gh-accel/tools/android-34/android.jar | ANDROID_JAR |
-| apktool 2.12.1 jar | ~/workspace/apps/tools/apktool_2.12.1.jar | APKTOOL_JAR |
-| 签名 | ~/workspace/apps/signing/（signing.properties） | SIGN_DIR |
+| build-tools 14（d8/zipalign/apksigner/aapt） | <本地路径> | ANDROID_TOOLS |
+| JDK 17 | <本地路径> | JDK_HOME |
+| android.jar（API 34） | <本地路径> | ANDROID_JAR |
+| apktool 2.12.1 jar | <本地路径> | APKTOOL_JAR |
+| 签名 | <SIGN_DIR>/（signing.properties） | SIGN_DIR |
 
 apktool jar 来源：GitHub iBotPeaches/Apktool v2.12.1，经 gh-proxy 镜像下载，
 sha256=66cf4524a4a45a7f56567d08b2c9b6ec237bcdd78cee69fd4a59c8a0243aeafa。
@@ -50,7 +50,7 @@ sha256=66cf4524a4a45a7f56567d08b2c9b6ec237bcdd78cee69fd4a59c8a0243aeafa。
   Shizuku uid=2000、MCP tools/list 与一次 tools/call。
 - dex 版本写回 035 是为保 API 24-27 设备兼容；若未来新代码用到 035 后
   dex 特性（如默认方法 desugar 变化），需重新评估。
-- 并行开发源码在 `~/workspace/apps/next-src/` 时构建会一并编译；
+- 并行开发源码在 `<本地路径>` 时构建会一并编译；
   定稿后应归入工程 `src/main/java/` 并删除 next-src 副本，避免双份漂移。
 - Chromium 内核（Cefrium 约 168MiB）未进本管线：需 resources 合并与
   native lib 注入，另行评估，不要直接塞进 classes2。

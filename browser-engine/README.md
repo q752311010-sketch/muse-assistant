@@ -3,12 +3,12 @@
 一次性 Gradle 工程：把 Cefrium 0.23.0（Chromium 158.0.8127.18）引擎与
 助手 0.6.5 的 Manifest/资源合并构建，再注入助手原
 `classes.dex`/`classes2.dex` + `libtsbridge.so`，同签名重签。
-评估与路线依据：`~/workspace/apps/cefrium-eval/REPORT.md`。
+评估与路线依据：`<本地路径>`。
 **不用系统 WebView。**
 
 ## 产物
 
-`~/workspace/apps/muse-agent-0.6.5-chromium.apk`（181 MiB，未安装、未真机验证）
+`<本地路径>`（181 MiB，未安装、未真机验证）
 
 - 包名 `com.jj.museagen2`，versionCode 39 / versionName 0.6.5，
   minSdk 28（原 24 上调；API<29 无浏览器，NextBrowser 明确报错），
@@ -65,7 +65,7 @@ Chromium R 类。release 不混淆不 shrink（LGPL/Chromium 类名保留）。
 沙盒里 Java 不能开 TCP（连 127.0.0.1 都被拦，`Other TCP connections
 is turned off`），Gradle 直连仓库、daemon、Worker Daemon 全断。绕法：
 
-1. JDK25：`~/workspace/apps/cefrium-eval/jdk25`（Cefrium 类 major 69）。
+1. JDK25：`<本地路径>`（Cefrium 类 major 69）。
 2. Gradle 9.6.0 经 gh-proxy 下载：
    `https://gh-proxy.com/https://github.com/gradle/gradle-distributions/releases/download/v9.6.0/gradle-9.6.0-bin.zip`
 3. Android SDK：curl 直下 platform-37.0_r02.zip + 已有 build-tools 37；
@@ -84,11 +84,11 @@ is turned off`），Gradle 直连仓库、daemon、Worker Daemon 全断。绕法
 tools/build-offline.sh   # -> app/build/outputs/apk/release/app-release-unsigned.apk
 python3 tools/inject-assistant.py \
   app/build/outputs/apk/release/app-release-unsigned.apk \
-  ~/workspace/apps/muse-agent-0.6.5.apk out/merged-unsigned.apk
+  <本地路径> out/merged-unsigned.apk
 tools/android-sdk/build-tools/37.0.0/zipalign -f -p 4 \
   out/merged-unsigned.apk out/merged-aligned.apk
-# apksigner sign --ks ~/workspace/apps/signing/…（凭据见 signing.properties，勿入库）
-#   --out ~/workspace/apps/muse-agent-0.6.5-chromium.apk out/merged-aligned.apk
+# apksigner sign --ks <你的签名目录>/…（凭据见 signing.properties，勿入库）
+#   --out <本地路径> out/merged-aligned.apk
 ```
 
 正常机器上可把 `settings.gradle` 仓库换回 google()/mavenCentral()/

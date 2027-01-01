@@ -1,6 +1,5 @@
 # 架构摘要
 
-详版解析：`~/workspace/apps/muse-assistant-full-analysis.md`（2026-12-30）。
 本页只记构建/整合需要的骨架。
 
 ## 本体（0.6.4，classes.dex + libtsbridge.so）
@@ -10,7 +9,7 @@
   （Application，classes2.dex，GitHub 镜像池自动更新）。
 - 服务层：`AgentService` 前台服务拉起三件套——`LocalServer`（回环 18766
   HTTP+MCP）、`TailnetBridge`（libtsbridge.so = tsnet 子进程，内置组网节点，
-  不占 VPN 槽）、中转轮询（chat.7523.dpdns.org/agent/*，20s）。
+  不占 VPN 槽）、中转轮询（用户自填中转地址 /agent/*，20s；公开版无默认中转）。
 - 执行层：`TaskExecutor.execute()`（130 action）→ shell（AdbWireless →
   Shizuku/Stellar uid=2000 → 普通 shell 降级）/ `PluginManager`（14 插件）/
   `VirtualDisplayManager`（虚拟屏，不自动释放）。

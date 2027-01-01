@@ -1,0 +1,474 @@
+package com.jj.museagent.next;
+
+/*
+ * 浏览器模块安装入口（0.7.6 双包，0.7.7 增强下载）。
+ *
+ * 为什么模块是「带浏览器完整包」覆盖安装，而不是下载 zip 动态加载：
+ * Cefrium/Chromium 渲染进程是 Manifest 声明的 isolatedProcess 服务，
+ * 隔离进程只能访问 APK 内 dex/so，下载到数据目录的 dex/so 加载不了。
+ * 所以模块包 = 核心 + Cefrium 引擎整包，同签名覆盖安装，数据保留；
+ * 核心包首页入口负责下载/校验/调安装器。
+ *
+ * 0.7.7：分片下载断点续传（Range）+ 失败自动重试退避 + 进度百分比；
+ * 「复制链接外部下载」复制直链到剪贴板（updates.json 优先，单文件
+ * 直链优先 single_url，没有则复制分片链接）；「导入本地文件」选外部
+ * 下载好的完整包，校验 MD5 后调安装器。
+ *
+ * 下载地址/MD5：优先读 updates.json 的 muse-agent-browser 条目
+ * （jsDelivr，地址过期可远程换），读不到用构建时写死的兜底值。
+ */
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.widget.Toast;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.security.MessageDigest;
+import java.util.Locale;
+
+public final class BrowserModule {
+    private BrowserModule() {}
+
+    // 构建时注入（模块包先构建算 MD5/上传拿地址，再构建核心包）
+    static final String FALLBACK_URL = "__MODULE_URL__";
+    static final String FALLBACK_MD5 = "__MODULE_MD5__";
+    static final long FALLBACK_SIZE = __MODULE_SIZE__L;
+    private static final String MANIFEST_URL =
+            "https://cdn.jsdelivr.net/gh/q752311010-sketch/dianyingjuhe@master/public/updates.json";
+    private static final int MAX_RETRY = 5;
+
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    static volatile boolean downloading = false;
+    static volatile int progressPct = -1;
+    static volatile String stateText = "";
+
+    /** 引擎是否已在本包内（装了带浏览器完整包）。 */
+    public static boolean enginePresent() {
+        try {
+            Class.forName("com.cefrium.Cefrium");
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    public static String statusLine() {
+        if (enginePresent()) return "已安装（完整 Chromium 内核）";
+        if (downloading) {
+            return progressPct >= 0
+                    ? "下载中 " + progressPct + "%（断线自动续传重试）"
+                    : "下载中…";
+        }
+        if (stateText.length() > 0) return stateText;
+        long mb = FALLBACK_SIZE > 0 ? FALLBACK_SIZE / 1024 / 1024 : 181;
+        return "未安装（约 " + mb + "M，点下面下载，或复制链接外部下载后导入）";
+    }
+
+    public static String buttonLabel() {
+        if (enginePresent()) return "浏览器模块已安装";
+        if (downloading) return "浏览器模块下载中…";
+        return "下载安装浏览器模块";
+    }
+
+    /** 首页按钮点按：已安装不动作；下载中不重复；否则确认后下载。 */
+    public static void onButtonClick(final Activity act, final Runnable refresh) {
+        if (enginePresent()) {
+            Toast.makeText(act, "浏览器模块已安装，首次用浏览器时自动拉起",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (downloading) {
+            Toast.makeText(act, "正在下载，别重复点", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        long mb = FALLBACK_SIZE > 0 ? FALLBACK_SIZE / 1024 / 1024 : 181;
+        new AlertDialog.Builder(act)
+                .setTitle("下载浏览器模块")
+                .setMessage("约 " + mb + "M，下载后校验并覆盖安装（同签名，数据保留）。"
+                        + "断线会自动续传重试。建议连 WiFi。")
+                .setPositiveButton("下载", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        startDownload(act, refresh);
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 复制下载直链到剪贴板，粘贴到外部下载器下载。updates.json 优先。 */
+    public static void copyDownloadLink(final Activity act) {
+        new Thread(new Runnable() {
+            public void run() {
+                String[] info = resolveInfo();
+                final String url = info[0];
+                MAIN.post(new Runnable() {
+                    public void run() {
+                        if (url == null || !url.startsWith("http")) {
+                            Toast.makeText(act, "下载地址未配置", Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        String[] parts = url.split(",");
+                        StringBuilder sb = new StringBuilder();
+                        for (String p : parts) {
+                            if (sb.length() > 0) sb.append("\n");
+                            sb.append(p.trim());
+                        }
+                        ClipboardManager cm = (ClipboardManager)
+                                act.getSystemService(Context.CLIPBOARD_SERVICE);
+                        if (cm != null) {
+                            cm.setPrimaryClip(ClipData.newPlainText(
+                                    "browser-module-url", sb.toString()));
+                        }
+                        Toast.makeText(act, parts.length > 1
+                                        ? "已复制 " + parts.length
+                                                + " 个分片链接，外部下载后拼成一个 apk 再导入"
+                                        : "下载直链已复制，粘贴到下载器即可",
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+            }
+        }, "browser-copy-link").start();
+    }
+
+    /** 导入外部下载好的完整包文件：复制进私有目录、校验 MD5、调安装器。 */
+    public static void importLocalFile(final Activity act, final Uri uri,
+                                       final Runnable refresh) {
+        if (downloading) {
+            Toast.makeText(act, "正在下载，等下载完再导入", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        downloading = true;
+        progressPct = -1;
+        stateText = "导入校验中…";
+        postRefresh(refresh);
+        final Context app = act.getApplicationContext();
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    String md5 = resolveInfo()[1];
+                    File dir = new File(app.getExternalFilesDir(null), "browser-module");
+                    if (!dir.exists()) dir.mkdirs();
+                    final File apk = new File(dir, "muse-agent-browser.apk");
+                    InputStream in = app.getContentResolver().openInputStream(uri);
+                    if (in == null) throw new Exception("读不到所选文件");
+                    FileOutputStream fos = new FileOutputStream(apk);
+                    byte[] buf = new byte[65536];
+                    long done = 0;
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        fos.write(buf, 0, n);
+                        done += n;
+                        if (FALLBACK_SIZE > 0) {
+                            progressPct = (int) Math.min(99, done * 100 / FALLBACK_SIZE);
+                        }
+                    }
+                    fos.close();
+                    in.close();
+                    if (apk.length() == 0) throw new Exception("所选文件为空");
+                    if (md5 != null && md5.length() == 32) {
+                        String got = md5Of(apk);
+                        if (!md5.equalsIgnoreCase(got)) {
+                            throw new Exception("MD5 校验失败，不是完整浏览器包或文件损坏");
+                        }
+                    }
+                    downloading = false;
+                    progressPct = 100;
+                    stateText = "导入校验通过，正在调安装器";
+                    postRefresh(refresh);
+                    MAIN.post(new Runnable() {
+                        public void run() { promptInstall(act, apk); }
+                    });
+                } catch (final Throwable e) {
+                    downloading = false;
+                    progressPct = -1;
+                    stateText = "导入失败：" + e.getMessage();
+                    postRefresh(refresh);
+                    MAIN.post(new Runnable() {
+                        public void run() {
+                            Toast.makeText(act, "导入失败：" + e.getMessage(),
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    });
+                }
+            }
+        }, "browser-import").start();
+    }
+
+    /** 返回 {url, md5}：updates.json 优先（single_url 单文件直链优先），兜底写死。 */
+    private static String[] resolveInfo() {
+        String url = FALLBACK_URL;
+        String md5 = FALLBACK_MD5;
+        try {
+            JSONObject info = fetchManifest();
+            if (info != null) {
+                String single = info.optString("single_url", "");
+                String u = info.optString("url", "");
+                String m = info.optString("md5", "");
+                if (single.startsWith("http")) url = single;
+                else if (u.startsWith("http")) url = u;
+                if (m.length() == 32) md5 = m.toLowerCase(Locale.US);
+            }
+        } catch (Throwable ignored) {}
+        return new String[]{url, md5};
+    }
+
+    private static void startDownload(final Activity act, final Runnable refresh) {
+        downloading = true;
+        progressPct = -1;
+        stateText = "";
+        if (refresh != null) refresh.run();
+        final Context app = act.getApplicationContext();
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    String[] info = resolveInfo();
+                    String url = info[0];
+                    String md5 = info[1];
+                    if (url == null || !url.startsWith("http")) {
+                        throw new Exception("下载地址未配置");
+                    }
+                    File dir = new File(app.getExternalFilesDir(null), "browser-module");
+                    if (!dir.exists()) dir.mkdirs();
+                    final File apk = new File(dir, "muse-agent-browser.apk");
+                    boolean haveGood = apk.isFile() && md5 != null
+                            && md5.length() == 32 && md5.equalsIgnoreCase(md5Of(apk));
+                    if (!haveGood) download(url, dir, apk, refresh);
+                    stateText = "校验中…";
+                    postRefresh(refresh);
+                    if (md5 != null && md5.length() == 32) {
+                        String got = md5Of(apk);
+                        if (!md5.equalsIgnoreCase(got)) {
+                            apk.delete();
+                            deleteParts(dir);
+                            throw new Exception("MD5 校验失败，已删除，点按钮重下");
+                        }
+                    }
+                    downloading = false;
+                    progressPct = 100;
+                    stateText = "已下载校验通过，正在调安装器";
+                    postRefresh(refresh);
+                    MAIN.post(new Runnable() {
+                        public void run() { promptInstall(act, apk); }
+                    });
+                } catch (final Throwable e) {
+                    downloading = false;
+                    progressPct = -1;
+                    stateText = "下载失败：" + e.getMessage() + "（点按钮续传重试）";
+                    postRefresh(refresh);
+                    MAIN.post(new Runnable() {
+                        public void run() {
+                            Toast.makeText(act, "浏览器模块下载失败：" + e.getMessage(),
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    });
+                }
+            }
+        }, "browser-module-dl").start();
+    }
+
+    private static void deleteParts(File dir) {
+        File[] fs = dir.listFiles();
+        if (fs == null) return;
+        for (File f : fs) {
+            if (f.getName().startsWith("part-")) f.delete();
+        }
+    }
+
+    private static void postRefresh(final Runnable refresh) {
+        if (refresh == null) return;
+        MAIN.post(new Runnable() { public void run() { refresh.run(); } });
+    }
+
+    private static JSONObject fetchManifest() throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(MANIFEST_URL).openConnection();
+        c.setConnectTimeout(10000);
+        c.setReadTimeout(10000);
+        c.setRequestProperty("User-Agent", "Mozilla/5.0");
+        BufferedReader br = new BufferedReader(
+                new InputStreamReader(c.getInputStream(), "UTF-8"));
+        StringBuilder sb = new StringBuilder();
+        String line;
+        while ((line = br.readLine()) != null) sb.append(line);
+        br.close();
+        c.disconnect();
+        JSONObject root = new JSONObject(sb.toString());
+        return root.optJSONObject("muse-agent-browser");
+    }
+
+    /**
+     * 分片下载：每片独立文件 part-N.bin，断点续传（Range），失败自动
+     * 重试退避（2/4/8/16/30 秒），全部分片齐后拼接成 apk。
+     * url 可为逗号分隔的分片地址，或单文件直链。
+     */
+    private static void download(String url, File dir, File out,
+                                 final Runnable refresh) throws Exception {
+        String[] parts = url.split(",");
+        long[] partDone = new long[parts.length];
+        for (int i = 0; i < parts.length; i++) {
+            File pf = new File(dir, "part-" + i + ".bin");
+            partDone[i] = pf.isFile() ? pf.length() : 0;
+        }
+        for (int i = 0; i < parts.length; i++) {
+            File pf = new File(dir, "part-" + i + ".bin");
+            Exception last = null;
+            for (int attempt = 0; attempt <= MAX_RETRY; attempt++) {
+                try {
+                    downloadPart(parts[i].trim(), pf, partDone, i, refresh);
+                    last = null;
+                    break;
+                } catch (Exception e) {
+                    last = e;
+                    partDone[i] = pf.isFile() ? pf.length() : 0;
+                    if (attempt < MAX_RETRY) {
+                        stateText = "下载中断，自动重试 " + (attempt + 1)
+                                + "/" + MAX_RETRY + "…";
+                        postRefresh(refresh);
+                        Thread.sleep(Math.min(30000, 2000L << attempt));
+                    }
+                }
+            }
+            if (last != null) throw last;
+        }
+        // 拼接
+        FileOutputStream fos = new FileOutputStream(out);
+        byte[] buf = new byte[65536];
+        for (int i = 0; i < parts.length; i++) {
+            File pf = new File(dir, "part-" + i + ".bin");
+            InputStream in = new FileInputStream(pf);
+            int n;
+            while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
+            in.close();
+        }
+        fos.close();
+        if (out.length() == 0) throw new Exception("下载文件为空");
+        deleteParts(dir);
+    }
+
+    private static void downloadPart(String url, File pf, long[] partDone,
+                                     int idx, final Runnable refresh)
+            throws Exception {
+        long have = pf.isFile() ? pf.length() : 0;
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(20000);
+        c.setReadTimeout(60000);
+        c.setRequestProperty("User-Agent", "Mozilla/5.0");
+        c.setInstanceFollowRedirects(true);
+        if (have > 0) c.setRequestProperty("Range", "bytes=" + have + "-");
+        int code = c.getResponseCode();
+        boolean append;
+        if (code == 206) {
+            append = true; // 服务器支持续传
+        } else if (code == 200) {
+            append = false; // 不支持 Range，从头下这一片
+            have = 0;
+        } else if (code == 416 && have > 0) {
+            c.disconnect();
+            return; // 这一片已下完
+        } else {
+            c.disconnect();
+            throw new Exception("HTTP " + code);
+        }
+        InputStream in = c.getInputStream();
+        FileOutputStream fos = new FileOutputStream(pf, append);
+        byte[] buf = new byte[65536];
+        long done = have;
+        int lastPct = -1;
+        try {
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                fos.write(buf, 0, n);
+                done += n;
+                partDone[idx] = done;
+                if (FALLBACK_SIZE > 0) {
+                    long total = 0;
+                    for (long v : partDone) total += v;
+                    int pct = (int) Math.min(99, total * 100 / FALLBACK_SIZE);
+                    if (pct != lastPct) {
+                        lastPct = pct;
+                        progressPct = pct;
+                        postRefresh(refresh);
+                    }
+                }
+            }
+        } finally {
+            fos.close();
+            in.close();
+            c.disconnect();
+        }
+        partDone[idx] = pf.length();
+    }
+
+    private static String md5Of(File f) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("MD5");
+        InputStream in = new FileInputStream(f);
+        byte[] buf = new byte[65536];
+        int n;
+        while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+        in.close();
+        StringBuilder sb = new StringBuilder();
+        for (byte b : md.digest()) sb.append(String.format("%02x", b & 0xff));
+        return sb.toString();
+    }
+
+    private static boolean canInstall(Activity act) {
+        if (Build.VERSION.SDK_INT < 26) return true;
+        try { return act.getPackageManager().canRequestPackageInstalls(); }
+        catch (Exception e) { return false; }
+    }
+
+    private static void promptInstall(final Activity act, final File apk) {
+        if (!canInstall(act)) {
+            new AlertDialog.Builder(act)
+                    .setTitle("需要安装权限")
+                    .setMessage("浏览器模块已下载校验完成。请允许本应用安装未知应用，"
+                            + "返回首页再点一次「下载安装浏览器模块」会直接安装已下载的包。")
+                    .setPositiveButton("去授权", new DialogInterface.OnClickListener() {
+                        public void onClick(DialogInterface d, int w) {
+                            try {
+                                Intent i = new Intent(
+                                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                        Uri.parse("package:" + act.getPackageName()));
+                                act.startActivity(i);
+                            } catch (Exception e) {
+                                Toast.makeText(act, "" + e, Toast.LENGTH_LONG).show();
+                            }
+                        }
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
+            return;
+        }
+        try {
+            Uri.Builder b = new Uri.Builder().scheme("content")
+                    .authority("com.jj.museagent.apkprovide2").appendPath("apk");
+            for (String s : apk.getCanonicalFile().getAbsolutePath().split("/")) {
+                if (s.length() > 0) b.appendPath(s);
+            }
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(b.build(), "application/vnd.android.package-archive");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_ACTIVITY_NEW_TASK);
+            act.startActivity(i);
+        } catch (Exception e) {
+            Toast.makeText(act, "调安装器失败：" + e, Toast.LENGTH_LONG).show();
+        }
+    }
+}

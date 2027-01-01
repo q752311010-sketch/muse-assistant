@@ -13,5 +13,5 @@ JJ 2026-12-30 同意借参考：以下只借思路/做法，引入任何代码�
   危险模式警告 + approve/free/deny 三档。
 - **DroidPod**：界面布局（首页状态、常用大开关、活动记录与设置分开）、
   按文字找按钮点中心、脚本预检与保存批准策略。对比报告：
-  `~/workspace/apps/droidpod-architecture.md`、
-  吸取方案 `~/workspace/apps/droidpod-absorb-plan-0.6.5.md`。
+  `<本地路径>`、
+  吸取方案 `<本地路径>`。

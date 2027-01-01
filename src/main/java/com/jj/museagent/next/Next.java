@@ -71,6 +71,7 @@ public final class Next {
             new File(ctx.getFilesDir(), "scripts-pending").mkdirs();
             ScriptStore.dir(ctx);
             Log.i("MuseNext", "Next.init ok");
+            RelayWs.start(ctx.getApplicationContext());
             autoGrantIfRoot(ctx.getApplicationContext());
         } catch (Throwable e) {
             Log.i("MuseNext", "Next.init err " + e);

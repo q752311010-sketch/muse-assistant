@@ -110,6 +110,7 @@ public final class NextFeatures {
             if ("shell".equals(n)) return shellTool(ctx, a);
             if ("vd_launch".equals(n)) return vdLaunch(ctx, a);
             if ("vd_screenshot".equals(n)) return vdScreenshot(ctx, a);
+            if ("vd_move_task".equals(n)) return vdMoveTask(ctx, a);
             if ("browser_status".equals(n)) return browserCall(ctx, a, false);
             return err("未知工具: " + name);
         } catch (Exception e) {
@@ -212,6 +213,35 @@ public final class NextFeatures {
         o.put("launched", out.contains("Starting") || dump.contains(comp.split("/")[0]));
         return ok(o);
     }
+    /** 把已有 task 搬到指定 display：shell cmd activity display move-stack
+     *  （uid2000），不依赖 Shizuku UserService 绑定；搬后 stack list 回读验证。 */
+    private static String vdMoveTask(Context ctx, JSONObject a) throws Exception {
+        int taskId = a.optInt("taskId", a.optInt("task_id", -1));
+        int display = a.has("displayId") ? a.optInt("displayId", -1)
+                : a.optInt("display", VirtualDisplayManager.displayId());
+        if (taskId <= 0) return err("vd_move_task 需要 taskId");
+        if (display < 0) return err("vd_move_task 需要 displayId（虚拟屏未创建）");
+        String script = "cmd activity display move-stack " + taskId + " " + display
+                + " 2>&1; echo ---VERIFY---; cmd activity stack list 2>/dev/null"
+                + " | grep -E '^RootTask id=" + taskId + " |taskId=" + taskId + ":'";
+        JSONObject r = runScriptSystem(ctx, script,
+                new ArrayList<String>(), new LinkedHashMap<String, String>(), 20000);
+        String out = r.optString("stdout", "");
+        boolean okMove = out.contains("RootTask id=" + taskId)
+                && out.contains("displayId=" + display);
+        JSONObject o = new JSONObject();
+        o.put("taskId", taskId);
+        o.put("displayId", display);
+        o.put("moved", okMove);
+        o.put("output", clip(out, 2000));
+        if (!okMove) {
+            o.put("ok", false);
+            o.put("error", "move-stack 后回读 task 未落 display=" + display);
+            return o.toString();
+        }
+        return ok(o);
+    }
+
     private static String vdScreenshot(Context ctx, JSONObject a) throws Exception {
         int did = a.optInt("displayId", VirtualDisplayManager.displayId());
         if (did <= 0) return err("无虚拟屏，先 vd_create");
@@ -226,10 +256,11 @@ public final class NextFeatures {
                 android.graphics.Bitmap bmp = (android.graphics.Bitmap) fld.get(null);
                 if (bmp != null) {
                     ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                    bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 90, bos);
+                    bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 55, bos);
                     JSONObject o = new JSONObject();
-                    o.put("displayId", did); o.put("format", "png");
+                    o.put("displayId", did); o.put("format", "jpeg");
                     o.put("bytes", bos.size()); o.put("source", "frame_cache");
+                    try { FileOutputStream fos = new FileOutputStream("/sdcard/muse-vd-shot.jpg"); fos.write(bos.toByteArray()); fos.close(); o.put("path", "/sdcard/muse-vd-shot.jpg"); } catch (Exception ignored2) {}
                     o.put("image_base64", Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP));
                     return ok(o);
                 }
@@ -308,6 +339,32 @@ public final class NextFeatures {
     private static final String A11Y_OFF =
             "无障碍未开启：AgentAccessibilityService 未运行，请在系统设置>无障碍里开启「Muse助手无障碍」后再用控件树/按文字点击（截图通道不受影响）";
 
+    /** 指定 display 的无障碍窗口。getWindows() 只返回默认屏，虚拟屏必须用
+     *  getWindowsOnAllDisplays()（API 30+），否则永远读不到虚拟屏。 */
+    private static List<AccessibilityWindowInfo> windowsForDisplay(
+            AccessibilityService svc, int display) {
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.util.SparseArray<List<AccessibilityWindowInfo>> all =
+                        svc.getWindowsOnAllDisplays();
+                if (all != null) {
+                    List<AccessibilityWindowInfo> wins = all.get(display);
+                    if (wins != null) return wins;
+                }
+                return new ArrayList<AccessibilityWindowInfo>();
+            }
+        } catch (Exception ignored) {
+        }
+        List<AccessibilityWindowInfo> wins = svc.getWindows();
+        List<AccessibilityWindowInfo> out = new ArrayList<AccessibilityWindowInfo>();
+        if (wins != null) {
+            for (int i = 0; i < wins.size(); i++) {
+                if (wins.get(i).getDisplayId() == display) out.add(wins.get(i));
+            }
+        }
+        return out;
+    }
+
     private static String screenTree(Context ctx, JSONObject a) throws Exception {
         AccessibilityService svc = requireA11y();
         if (svc == null) return err(A11Y_OFF);
@@ -337,7 +394,7 @@ public final class NextFeatures {
             root.recycle();
         } else {
             boolean found = false;
-            List<AccessibilityWindowInfo> wins = svc.getWindows();
+            List<AccessibilityWindowInfo> wins = windowsForDisplay(svc, display);
             if (wins != null) {
                 for (int i = 0; i < wins.size(); i++) {
                     AccessibilityWindowInfo w = wins.get(i);
@@ -597,7 +654,7 @@ public final class NextFeatures {
             // 1) 无障碍窗口（该 display）
             AccessibilityService svc = requireA11y();
             if (svc != null) {
-                List<AccessibilityWindowInfo> wins = svc.getWindows();
+                List<AccessibilityWindowInfo> wins = windowsForDisplay(svc, display);
                 if (wins != null) {
                     for (int i = 0; i < wins.size(); i++) {
                         if (wins.get(i).getDisplayId() != display) continue;
@@ -769,6 +826,18 @@ public final class NextFeatures {
                     new ArrayList<String>(), new LinkedHashMap<String, String>(), 20000);
             String xml = r.optString("stdout", "");
             if (xml.indexOf("<node") < 0) return null;
+            // 实测 uiautomator dump --display 在小米 Android17 忽略 display 返回主屏树；
+            // 根节点尺寸超过虚拟屏即判定主屏树，绝不拿来点虚拟屏（会误点主屏）。
+            if (display > 0) {
+                java.util.regex.Matcher rm = Pattern.compile(
+                        "bounds=\"\\[0,0\\]\\[(\\d+),(\\d+)\\]\"").matcher(xml);
+                if (rm.find()) {
+                    int rw = Integer.parseInt(rm.group(1));
+                    int rh = Integer.parseInt(rm.group(2));
+                    if (rw > VirtualDisplayManager.width()
+                            || rh > VirtualDisplayManager.height()) return null;
+                }
+            }
             JSONArray nodes = new JSONArray();
             String pkg = "";
             java.util.regex.Matcher m = Pattern.compile("<node\\s+([^>]*?)/?>").matcher(xml);
@@ -842,7 +911,7 @@ public final class NextFeatures {
                 AccessibilityNodeInfo root = svc.getRootInActiveWindow();
                 if (root != null) roots.add(root);
             } else {
-                List<AccessibilityWindowInfo> wins = svc.getWindows();
+                List<AccessibilityWindowInfo> wins = windowsForDisplay(svc, display);
                 if (wins != null) {
                     for (int i = 0; i < wins.size(); i++) {
                         if (wins.get(i).getDisplayId() == display) {

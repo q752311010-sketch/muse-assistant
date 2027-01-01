@@ -2,7 +2,7 @@
 """Muse 助手 0.6.6 构建（简洁唯一界面）：二进制注入式（不重建 Gradle 工程）。
 
 管线：
-  1. 编译新代码 src/main/java/**（+ 可选 ~/workspace/apps/next-src/**，同名类取 mtime 新者）
+  1. 编译新代码 src/main/java/**（+ 可选 <本地路径>，同名类取 mtime 新者）
      + MirrorUpdater 模板副本（onCreate 反射调用 Next.init）
      + 缺失的必需类用 stubs/ 占位（日志明示 STUB，待替换）
      编译期 classpath = android.jar + stubs-compile/（旧类签名 stub，不进 dex）
@@ -24,7 +24,7 @@
   python3 build/next-build.py [--base <0.6.4.apk>] [--out <0.6.5.apk>]
                               [--no-smali] [--keep-work]
 环境变量可覆盖：ANDROID_TOOLS JDK_HOME ANDROID_JAR APKTOOL_JAR SIGN_DIR
-默认基包 ~/workspace/apps/muse-agent-0.6.4.apk，默认输出 ~/workspace/apps/muse-agent-0.6.6.apk
+默认基包 <本地路径>，默认输出 <本地路径>
 不安装到手机。
 """
 import argparse

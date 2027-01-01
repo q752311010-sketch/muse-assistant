@@ -500,6 +500,13 @@ public final class NextMcp {
                 schema(true, props()),
                 ANN_READ, ROUTE_EXECUTOR));
 
+        list.add(new Tool("vd_move_task",
+                "把已有 task 搬到虚拟屏（shell move-stack，不依赖 UserService 绑定），搬后回读验证落屏。",
+                schema(false, props(
+                        "taskId", pInt("root task id（必填）"),
+                        "displayId", pInt("目标 display id（不传=当前虚拟屏）")), "taskId"),
+                ANN_WRITE, ROUTE_FEATURES));
+
         list.add(new Tool("vd_screenshot",
                 "虚拟屏截图，返回 base64 图片数据。控件树读不懂时再用截图。",
                 schema(false, props(

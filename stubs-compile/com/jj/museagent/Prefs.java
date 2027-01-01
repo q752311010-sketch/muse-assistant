@@ -4,7 +4,7 @@ package com.jj.museagent;
 import android.content.Context;
 import android.content.SharedPreferences;
 public final class Prefs {
-    public static final String BASE_URL = "https://chat.7523.dpdns.org";
+    public static final String BASE_URL = "" // 公开版无默认中转，用户自填;
     private Prefs() {}
     public static SharedPreferences sp(Context c) { throw new RuntimeException("stub"); }
     public static String baseUrl(Context c) { throw new RuntimeException("stub"); }

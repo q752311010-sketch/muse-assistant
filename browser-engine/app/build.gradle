@@ -2,7 +2,7 @@
 // engine merged with the assistant's Manifest/resources, then inject the
 // assistant's original classes.dex/classes2.dex + libtsbridge.so into the
 // resulting APK and re-sign with the assistant signing key.
-// See ../docs and ~/workspace/apps/cefrium-eval/REPORT.md.
+// See ../docs and <本地路径>
 plugins {
     id 'com.android.application' version '9.4.1'
     id 'com.cefrium' version '0.23.0'
