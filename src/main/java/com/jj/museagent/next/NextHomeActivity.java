@@ -88,6 +88,8 @@ public class NextHomeActivity extends Activity {
     private static final int WARN = 0xFFD97706;
     private static final int BAD = 0xFFDC2626;
     private static final int LINE = 0xFFE6E6EB;
+    private static final int BTN_BG = 0xFFEDEDF0;
+    private static final int ACCENT_SOFT = 0xFFE9E6FF;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private FrameLayout content;
@@ -99,7 +101,7 @@ public class NextHomeActivity extends Activity {
     private boolean autoGrantTried;
     // 设置页折叠分区展开状态（默认只展开部署与权限，页面保持短）
     private final java.util.HashSet<String> expanded = new java.util.HashSet<String>();
-    { expanded.add("deploy"); }
+    { expanded.add("switches"); }
     // 一键部署状态（与原 MainActivity 同流程）
     private boolean deployActive;
     private int deployStep;
@@ -164,9 +166,11 @@ public class NextHomeActivity extends Activity {
         tabBtns = new Button[3];
         for (int i = 0; i < 3; i++) {
             final int idx = i;
-            Button b = new Button(this);
+            Button b = btn();
             b.setText(names[i]);
             b.setTextSize(16);
+            b.setMinHeight(dp(52));
+            b.setMinimumHeight(dp(52));
             b.setAllCaps(false);
             b.setOnClickListener(new View.OnClickListener() {
                 public void onClick(View v) { showTab(idx); }
@@ -291,7 +295,10 @@ public class NextHomeActivity extends Activity {
         if (res != RESULT_OK || data == null || data.getData() == null) return;
         if (req == 7102) {
             BrowserModule.importLocalFile(this, data.getData(),
-                    new Runnable() { public void run() { refreshHome(); } });
+                    new Runnable() { public void run() {
+                        refreshHome();
+                        if (tab == 2) showTab(2);
+                    } });
             return;
         }
         if (req != 7101) return;
@@ -373,6 +380,7 @@ public class NextHomeActivity extends Activity {
     // ================= 首页 =================
 
     private View buildHome() {
+        // 首页定位状态页（JJ 2027-01-01）：只留状态、权限体检、复制接入、一键部署
         ScrollView sv = new ScrollView(this);
         LinearLayout col = column();
         sv.addView(col);
@@ -384,28 +392,32 @@ public class NextHomeActivity extends Activity {
         card.addView(statusRows);
         col.addView(card);
 
-        // 复制接入消息移到主页，方便用户复制发给智能体（JJ 2027-01-01）
-        col.addView(sectionTitle("接入智能体"));
-        LinearLayout jcard = card();
-        jcard.addView(primaryButton("复制接入消息（给智能体）", new View.OnClickListener() {
-            public void onClick(View v) { copyJoinMessage(); }
-        }), matchWrap());
-        jcard.addView(text("复制后粘贴发给智能体即可（含 Key，别发给无关的人）", 12, MUTED, false));
-        col.addView(jcard);
-
-        // 安装体检（吸收 Pinky Checkup）：逐项打勾，未过项点行直达设置
-        col.addView(sectionTitle("安装体检（未过项点行去设置）"));
+        col.addView(sectionTitle("权限体检（未过项点行去设置）"));
         LinearLayout ccard = card();
         checkupRows = new LinearLayout(this);
         checkupRows.setOrientation(LinearLayout.VERTICAL);
         ccard.addView(checkupRows);
         col.addView(ccard);
 
-        // 浏览器模块入口（双包：核心先装，浏览器后下，不藏暗门）
-        col.addView(sectionTitle("浏览器模块"));
-        LinearLayout bcard = card();
+        col.addView(sectionTitle("快捷操作"));
+        LinearLayout jcard = card();
+        jcard.addView(primaryButton("复制接入消息（给智能体）", new View.OnClickListener() {
+            public void onClick(View v) { copyJoinMessage(); }
+        }), matchWrap());
+        jcard.addView(text("复制后粘贴发给智能体即可（含 Key，别发给无关的人）", 12, MUTED, false));
+        jcard.addView(plainButton(deployActive ? "一键部署进行中…" : "一键部署",
+                new View.OnClickListener() {
+                    public void onClick(View v) { if (!deployActive) startDeploy(); }
+                }), matchWrap());
+        jcard.addView(text("按清单逐项开权限；其它设置都在设置页。", 12, MUTED, false));
+        col.addView(jcard);
+        return sv;
+    }
+
+    // 设置页：浏览器模块（原首页移入）
+    private void fillBrowser(LinearLayout body) {
         browserStatus = text(BrowserModule.statusLine(), 14, MUTED, false);
-        bcard.addView(browserStatus);
+        body.addView(browserStatus);
         browserBtn = plainButton(BrowserModule.buttonLabel(),
                 new View.OnClickListener() {
                     public void onClick(View v) {
@@ -415,21 +427,15 @@ public class NextHomeActivity extends Activity {
                                 });
                     }
                 });
-        bcard.addView(browserBtn, matchWrap());
+        body.addView(browserBtn, matchWrap());
         LinearLayout brow = new LinearLayout(this);
         brow.setOrientation(LinearLayout.HORIZONTAL);
-        Button copyLinkBtn = new Button(this);
-        copyLinkBtn.setText("复制链接外部下载");
-        copyLinkBtn.setAllCaps(false);
-        copyLinkBtn.setOnClickListener(new View.OnClickListener() {
+        Button copyLinkBtn = smallBtn("复制链接外部下载", new View.OnClickListener() {
             public void onClick(View v) {
                 BrowserModule.copyDownloadLink(NextHomeActivity.this);
             }
         });
-        Button importBtn = new Button(this);
-        importBtn.setText("导入本地文件");
-        importBtn.setAllCaps(false);
-        importBtn.setOnClickListener(new View.OnClickListener() {
+        Button importBtn = smallBtn("导入本地文件", new View.OnClickListener() {
             public void onClick(View v) {
                 try {
                     Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -439,33 +445,14 @@ public class NextHomeActivity extends Activity {
                 } catch (Exception e) { toast("打不开文件选择器: " + e); }
             }
         });
-        brow.addView(copyLinkBtn, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        brow.addView(importBtn, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        bcard.addView(brow, matchWrap());
-        col.addView(bcard);
+        brow.addView(copyLinkBtn, weightLp());
+        brow.addView(importBtn, weightLp());
+        body.addView(brow, matchWrap());
+    }
 
-        // 手动释放虚拟屏（首页直接点，不用进设置深处）
-        col.addView(sectionTitle("虚拟屏"));
-        LinearLayout vdcard = card();
-        vdcard.addView(plainButton("释放虚拟屏（本地）", new View.OnClickListener() {
-            public void onClick(View v) {
-                try {
-                    VirtualDisplayManager.release(NextHomeActivity.this);
-                    toast("虚拟屏已释放");
-                } catch (Throwable e) { toast("释放失败：" + e); }
-                handler.postDelayed(new Runnable() {
-                    public void run() { refreshHome(); }
-                }, 600);
-            }
-        }), matchWrap());
-        col.addView(vdcard);
-
-        col.addView(sectionTitle("常用开关"));
-        LinearLayout sw = card();
-
-        remoteSwitch = bigSwitch(sw, "远程控制", "暂停后接不到任务",
+    // 设置页：常用开关+虚拟屏（原首页移入）
+    private void fillSwitches(LinearLayout body) {
+        remoteSwitch = bigSwitch(body, "远程控制", "暂停后接不到任务",
                 new Switch.OnCheckedChangeListener() {
                     public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
                         if (suppressSwitch) return;
@@ -482,9 +469,8 @@ public class NextHomeActivity extends Activity {
                         }, 800);
                     }
                 });
-
-        divider(sw);
-        publicSwitch = bigSwitch(sw, "公网 MCP", "云端智能体连接入口",
+        divider(body);
+        publicSwitch = bigSwitch(body, "公网 MCP", "云端智能体连接入口",
                 new Switch.OnCheckedChangeListener() {
                     public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
                         if (suppressSwitch) return;
@@ -501,10 +487,19 @@ public class NextHomeActivity extends Activity {
                 refreshHome();
             }
         });
-        sw.addView(tierBtn, matchWrap());
-        col.addView(sw);
-
-        return sv;
+        body.addView(tierBtn, matchWrap());
+        divider(body);
+        body.addView(plainButton("释放虚拟屏（本地）", new View.OnClickListener() {
+            public void onClick(View v) {
+                try {
+                    VirtualDisplayManager.release(NextHomeActivity.this);
+                    toast("虚拟屏已释放");
+                } catch (Throwable e) { toast("释放失败：" + e); }
+                handler.postDelayed(new Runnable() {
+                    public void run() { refreshHome(); }
+                }, 600);
+            }
+        }), matchWrap());
     }
 
     private void refreshHome() {
@@ -591,7 +586,7 @@ public class NextHomeActivity extends Activity {
         if (policyBtns != null) for (int i = 0; i < 3; i++) {
             boolean sel = vals[i].equals(pol);
             policyBtns[i].setTextColor(sel ? Color.WHITE : INK);
-            policyBtns[i].setBackground(rounded(sel ? ACCENT : 0xFFEDEDF0, 12));
+            policyBtns[i].setBackground(rounded(sel ? ACCENT : BTN_BG, 12));
         }
     }
 
@@ -616,42 +611,102 @@ public class NextHomeActivity extends Activity {
     // ================= 活动 =================
 
     private View buildActivity() {
+        // 活动与日志真合并（JJ 2027-01-01）：同一张卡、同一条时间线，
+        // 活动事件与日志行按时间混排，不再上下两个分区。
         ScrollView sv = new ScrollView(this);
         LinearLayout col = column();
         sv.addView(col);
         col.addView(sectionTitle("活动与日志"));
-        Button refresh = plainButton("刷新", new View.OnClickListener() {
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.addView(smallBtn("刷新", new View.OnClickListener() {
             public void onClick(View v) { showTab(1); }
-        });
-        col.addView(refresh, matchWrap());
+        }), weightLp());
+        topRow.addView(smallBtn("清空日志", new View.OnClickListener() {
+            public void onClick(View v) {
+                callOld("LogStore", "clear", new Class<?>[0], new Object[0]);
+                toast("日志已清空");
+                showTab(1);
+            }
+        }), weightLp());
+        col.addView(topRow, matchWrap());
 
-        List<JSONObject> items = readEvents(100);
-        if (items.isEmpty()) {
-            col.addView(text("暂无活动记录", 15, MUTED, false));
-            addLogSection(col);
-            return sv;
-        }
-        LinearLayout card = card();
+        // 收集两类记录：[排序时间, 展示文本, 是否操控]
+        java.util.List<Object[]> rows = new java.util.ArrayList<Object[]>();
         SimpleDateFormat fmt = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US);
-        for (int i = 0; i < items.size(); i++) {
-            JSONObject e = items.get(i);
+        for (JSONObject e : readEvents(100)) {
             long ts = e.optLong("ts", 0);
             String type = e.optString("type", "?");
             JSONObject data = e.optJSONObject("data");
             String detail = data == null ? "" : summarize(data);
             boolean control = isControlRecord(type + " " + detail);
-            TextView tv = text((ts > 0 ? fmt.format(new Date(ts)) : "--")
-                    + "  " + (control ? "◆ 智能体操控 · " : "") + typeLabel(type)
-                    + (detail.length() > 0 ? "\n" + detail : ""), 14,
+            String label = (ts > 0 ? fmt.format(new Date(ts)) : "--")
+                    + "  [活动] " + (control ? "◆ 智能体操控 · " : "") + typeLabel(type)
+                    + (detail.length() > 0 ? "\n" + detail : "");
+            rows.add(new Object[]{ts, label, control});
+        }
+        String log = strOld("LogStore", "tail", new Class<?>[0], new Object[0]);
+        if (log != null) {
+            String[] lines = log.split("\n");
+            // 只取最近 100 行日志参与混排
+            for (int i = Math.max(0, lines.length - 100); i < lines.length; i++) {
+                String line = lines[i].trim();
+                if (line.isEmpty()) continue;
+                boolean control = isControlRecord(line);
+                rows.add(new Object[]{parseLogTime(line),
+                        "[日志] " + (control ? "◆ 智能体操控 · " : "") + redact(line), control});
+            }
+        }
+        java.util.Collections.sort(rows, new java.util.Comparator<Object[]>() {
+            public int compare(Object[] a, Object[] b) {
+                return Long.compare((Long) b[0], (Long) a[0]);
+            }
+        });
+        if (rows.isEmpty()) {
+            col.addView(text("暂无活动与日志记录", 15, MUTED, false));
+            return sv;
+        }
+        LinearLayout card = card();
+        int shown = Math.min(rows.size(), 150);
+        for (int i = 0; i < shown; i++) {
+            boolean control = (Boolean) rows.get(i)[2];
+            TextView tv = text((String) rows.get(i)[1], 13,
                     control ? ACCENT : INK, control);
             tv.setPadding(dp(8), dp(6), dp(8), dp(6));
-            if (control) tv.setBackground(rounded(0xFFE9E6FF, 10));
+            if (control) tv.setBackground(rounded(ACCENT_SOFT, 10));
             card.addView(tv);
-            if (i < items.size() - 1) divider(card);
+            if (i < shown - 1) divider(card);
         }
         col.addView(card);
-        addLogSection(col);
         return sv;
+    }
+
+    /** 解析日志行首时间（yyyy-MM-dd / MM-dd / HH:mm:ss），解析不到返回 0 排最后。 */
+    private long parseLogTime(String line) {
+        String[] pats = {"yyyy-MM-dd HH:mm:ss", "MM-dd HH:mm:ss", "HH:mm:ss"};
+        for (String pat : pats) {
+            if (line.length() < pat.length()) continue;
+            try {
+                SimpleDateFormat f = new SimpleDateFormat(pat, Locale.US);
+                f.setLenient(false);
+                Date d = f.parse(line.substring(0, pat.length()));
+                if (d == null) continue;
+                if ("yyyy-MM-dd HH:mm:ss".equals(pat)) return d.getTime();
+                java.util.Calendar now = java.util.Calendar.getInstance();
+                java.util.Calendar c = java.util.Calendar.getInstance();
+                c.setTime(d);
+                c.set(java.util.Calendar.YEAR, now.get(java.util.Calendar.YEAR));
+                if ("HH:mm:ss".equals(pat)) {
+                    c.set(java.util.Calendar.MONTH, now.get(java.util.Calendar.MONTH));
+                    c.set(java.util.Calendar.DAY_OF_MONTH,
+                            now.get(java.util.Calendar.DAY_OF_MONTH));
+                }
+                long t = c.getTimeInMillis();
+                if (t > now.getTimeInMillis() + 86400000L) t -= 365L * 86400000L;
+                return t;
+            } catch (Exception ignored) {}
+        }
+        return 0;
     }
 
     /** 智能体/其它连接操控手机的记录判定（高亮显示，JJ 2027-01-01）。 */
@@ -663,50 +718,6 @@ public class NextHomeActivity extends Activity {
                 || t.contains("远程控制") || t.contains("local/task")
                 || t.contains("vd_") || t.contains("virtualdisplay")
                 || t.contains("click") || t.contains("点击");
-    }
-
-    /** 日志里操控相关行整行高亮：浅紫底+紫字加粗。 */
-    private CharSequence highlightLog(String log) {
-        SpannableString sp = new SpannableString(log);
-        int start = 0;
-        while (start < log.length()) {
-            int nl = log.indexOf('\n', start);
-            int end = nl < 0 ? log.length() : nl;
-            if (isControlRecord(log.substring(start, end))) {
-                sp.setSpan(new BackgroundColorSpan(0xFFE9E6FF), start, end,
-                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
-                sp.setSpan(new ForegroundColorSpan(ACCENT), start, end,
-                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
-                sp.setSpan(new StyleSpan(Typeface.BOLD), start, end,
-                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
-            }
-            if (nl < 0) break;
-            start = nl + 1;
-        }
-        return sp;
-    }
-
-    /** 活动与日志合并（JJ 2027-01-01）：日志尾部+清空放活动页下方。 */
-    private void addLogSection(LinearLayout col) {
-        col.addView(sectionTitle("日志"));
-        LinearLayout lcard = card();
-        String log = strOld("LogStore", "tail", new Class<?>[0], new Object[0]);
-        TextView logView = text("", 12, MUTED, false);
-        logView.setText(highlightLog(log == null || log.isEmpty() ? "（暂无日志）" : log));
-        logView.setTypeface(Typeface.MONOSPACE);
-        logView.setTextIsSelectable(true);
-        ScrollView logScroll = new ScrollView(this);
-        logScroll.addView(logView);
-        lcard.addView(logScroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(280)));
-        rowBtn(lcard, "清空日志", new View.OnClickListener() {
-            public void onClick(View v) {
-                callOld("LogStore", "clear", new Class<?>[0], new Object[0]);
-                toast("日志已清空");
-                showTab(1);
-            }
-        });
-        col.addView(lcard);
     }
 
     /** 直接读 files/events.jsonl（EventStore 落盘格式），取最近 n 条，最新在前。 */
@@ -769,49 +780,22 @@ public class NextHomeActivity extends Activity {
     private interface SectionBody { void fill(LinearLayout body); }
 
     private View buildSettings() {
+        // 设置页统一排版（JJ 2027-01-01）：全部设置只在这里，分区折叠、样式一致
         ScrollView sv = new ScrollView(this);
         LinearLayout col = column();
         sv.addView(col);
-
-        // 管理员密码直接入口（无隐藏手势）
-        LinearLayout lockCard = card();
-        if (isUnlocked()) {
-            long remainMin = Math.max(1, unlockRemainingMs() / 60000);
-            lockCard.addView(text("完整设置已解锁（约 " + remainMin + " 分钟后自动锁定）", 15, OK, true));
-            lockCard.addView(plainButton("锁定（返回免密页）", new View.OnClickListener() {
-                public void onClick(View v) {
-                    callOld("LockManager", "lockNow", new Class<?>[0], new Object[0]);
-                    keyShown = false;
-                    toast("已锁定");
-                    showTab(2);
-                }
-            }), matchWrap());
-            boolean atOn = boolOld("LockManager", "antiTheftEnabled",
-                    new Class<?>[]{Context.class}, new Object[]{this});
-            lockCard.addView(text(atOn
-                    ? "防盗已开启：远程解锁+输错拍照（照片发你绑定的地址）"
-                    : "防盗未开启：远程解锁+输错拍照，默认关，自己开启绑自己地址", 13, MUTED, false));
-            lockCard.addView(plainButton(atOn ? "防盗设置（已开启，点此改/关）" : "开启防盗（远程解锁+输错拍照）",
-                    new View.OnClickListener() {
-                        public void onClick(View v) { showAntiTheftDialog(); }
-                    }), matchWrap());
-        } else {
-            boolean pwSet = Boolean.TRUE.equals(callOld("LockManager", "hasPassword",
-                    new Class<?>[]{Context.class}, new Object[]{this}));
-            lockCard.addView(text(pwSet ? "完整设置需要管理员密码" : "首次使用：自设管理员密码", 15, INK, true));
-            lockCard.addView(text(pwSet
-                    ? "连接、令牌、脚本、插件、日志解锁后显示；部署与权限免密可用。"
-                    : "无预置密码。点下面自己设置一个管理员密码（至少 6 位），只存本机。", 13, MUTED, false));
-            lockCard.addView(plainButton(pwSet ? "管理员密码（点此输入解锁）" : "自设管理员密码（点此设置）", new View.OnClickListener() {
-                public void onClick(View v) { showPasswordDialog(); }
-            }), matchWrap());
-        }
-        col.addView(lockCard);
-
+        section(col, "security", "安全与防盗", new SectionBody() {
+            public void fill(LinearLayout body) { fillSecurity(body); }
+        });
+        section(col, "switches", "常用开关", new SectionBody() {
+            public void fill(LinearLayout body) { fillSwitches(body); }
+        });
+        section(col, "browser", "浏览器模块", new SectionBody() {
+            public void fill(LinearLayout body) { fillBrowser(body); }
+        });
         section(col, "deploy", "部署与权限", new SectionBody() {
             public void fill(LinearLayout body) { fillDeploy(body); }
         });
-
         if (isUnlocked()) {
             section(col, "conn", "连接与令牌", new SectionBody() {
                 public void fill(LinearLayout body) { fillConnection(body); }
@@ -822,56 +806,91 @@ public class NextHomeActivity extends Activity {
             section(col, "plugin", "插件", new SectionBody() {
                 public void fill(LinearLayout body) { fillPlugins(body); }
             });
-            section(col, "log", "品牌引导", new SectionBody() {
+            section(col, "guide", "品牌引导", new SectionBody() {
                 public void fill(LinearLayout body) { fillLogGuide(body); }
             });
+        } else {
+            col.addView(text("连接与令牌、脚本、插件、品牌引导解锁后显示（安全与防盗里解锁）。",
+                    13, MUTED, false));
         }
+        section(col, "about", "关于与更新", new SectionBody() {
+            public void fill(LinearLayout body) { fillAbout(body); }
+        });
+        // 开关/浏览器/更新状态回填（控件在设置页，refreshHome 统一刷新）
+        handler.post(new Runnable() { public void run() { refreshHome(); } });
+        return sv;
+    }
 
-        section(col, "about", "关于", new SectionBody() {
-            public void fill(LinearLayout body) {
-                String ver = "?";
+    private void fillSecurity(LinearLayout body) {
+        if (isUnlocked()) {
+            long remainMin = Math.max(1, unlockRemainingMs() / 60000);
+            body.addView(text("完整设置已解锁（约 " + remainMin + " 分钟后自动锁定）", 15, OK, true));
+            body.addView(plainButton("锁定（返回免密页）", new View.OnClickListener() {
+                public void onClick(View v) {
+                    callOld("LockManager", "lockNow", new Class<?>[0], new Object[0]);
+                    keyShown = false;
+                    toast("已锁定");
+                    showTab(2);
+                }
+            }), matchWrap());
+            boolean atOn = boolOld("LockManager", "antiTheftEnabled",
+                    new Class<?>[]{Context.class}, new Object[]{this});
+            divider(body);
+            body.addView(text(atOn
+                    ? "防盗已开启：远程解锁+输错拍照（照片发你绑定的地址）"
+                    : "防盗未开启：远程解锁+输错拍照，默认关，自己开启绑自己地址", 13, MUTED, false));
+            body.addView(plainButton(atOn ? "防盗设置（已开启，点此改/关）" : "开启防盗（远程解锁+输错拍照）",
+                    new View.OnClickListener() {
+                        public void onClick(View v) { showAntiTheftDialog(); }
+                    }), matchWrap());
+        } else {
+            boolean pwSet = Boolean.TRUE.equals(callOld("LockManager", "hasPassword",
+                    new Class<?>[]{Context.class}, new Object[]{this}));
+            body.addView(text(pwSet ? "完整设置需要管理员密码" : "首次使用：自设管理员密码", 15, INK, true));
+            body.addView(text(pwSet
+                    ? "连接、令牌、脚本、插件、品牌引导解锁后显示；常用开关、浏览器、部署与权限免密可用。"
+                    : "无预置密码。点下面自己设置一个管理员密码（至少 6 位），只存本机。", 13, MUTED, false));
+            body.addView(primaryButton(pwSet ? "管理员密码（点此输入解锁）" : "自设管理员密码（点此设置）",
+                    new View.OnClickListener() {
+                        public void onClick(View v) { showPasswordDialog(); }
+                    }), matchWrap());
+        }
+    }
+
+    private void fillAbout(LinearLayout body) {
+        String ver = "?";
+        try {
+            android.content.pm.PackageInfo pi =
+                    getPackageManager().getPackageInfo(getPackageName(), 0);
+            ver = pi.versionName + "（" + pi.versionCode + "）";
+        } catch (Exception ignored) {}
+        body.addView(text("Muse 助手 " + ver + "\n包名 " + getPackageName()
+                + "\n首页看状态与权限，活动看记录，设置调全部细项。", 14, MUTED, false));
+        divider(body);
+        updateStatus = text("当前通道：" + BrowserModule.channelLabel(this)
+                + "（更新与浏览器核心下载共用）", 14, MUTED, false);
+        body.addView(updateStatus);
+        LinearLayout urow = new LinearLayout(this);
+        urow.setOrientation(LinearLayout.HORIZONTAL);
+        Button checkBtn = smallBtn("检查更新", new View.OnClickListener() {
+            public void onClick(View v) {
                 try {
-                    android.content.pm.PackageInfo pi =
-                            getPackageManager().getPackageInfo(getPackageName(), 0);
-                    ver = pi.versionName + "（" + pi.versionCode + "）";
-                } catch (Exception ignored) {}
-                body.addView(text("Muse 助手 " + ver + "\n包名 " + getPackageName()
-                        + "\n首页看状态，活动看记录，设置调细项。", 14, MUTED, false));
-                    // 软件更新放关于里（JJ 2027-01-01），通道可选镜像/直连
-            updateStatus = text("当前通道：" + BrowserModule.channelLabel(NextHomeActivity.this)
-                    + "（更新与浏览器核心下载共用）", 14, MUTED, false);
-            body.addView(updateStatus);
-            LinearLayout urow = new LinearLayout(NextHomeActivity.this);
-            urow.setOrientation(LinearLayout.HORIZONTAL);
-            Button checkBtn = new Button(NextHomeActivity.this);
-            checkBtn.setText("检查更新");
-            checkBtn.setAllCaps(false);
-            checkBtn.setOnClickListener(new View.OnClickListener() {
-                public void onClick(View v) {
-                    try {
-                        ((MirrorUpdater) getApplication()).checkNow(NextHomeActivity.this);
-                    } catch (Throwable e) { toast("检查更新失败：" + e); }
-                }
-            });
-            channelBtn = new Button(NextHomeActivity.this);
-            channelBtn.setText("通道：" + BrowserModule.channelLabel(NextHomeActivity.this) + "（点切换）");
-            channelBtn.setAllCaps(false);
-            channelBtn.setOnClickListener(new View.OnClickListener() {
-                public void onClick(View v) {
-                    boolean mirror = BrowserModule.useMirror(NextHomeActivity.this);
-                    BrowserModule.setChannel(NextHomeActivity.this, mirror ? "direct" : "mirror");
-                    toast("下载通道已切：" + BrowserModule.channelLabel(NextHomeActivity.this));
-                    refreshHome();
-                }
-            });
-            urow.addView(checkBtn, new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            urow.addView(channelBtn, new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            body.addView(urow, matchWrap());
+                    ((MirrorUpdater) getApplication()).checkNow(NextHomeActivity.this);
+                } catch (Throwable e) { toast("检查更新失败：" + e); }
             }
         });
-        return sv;
+        channelBtn = smallBtn("通道：" + BrowserModule.channelLabel(this) + "（点切换）",
+                new View.OnClickListener() {
+                    public void onClick(View v) {
+                        boolean mirror = BrowserModule.useMirror(NextHomeActivity.this);
+                        BrowserModule.setChannel(NextHomeActivity.this, mirror ? "direct" : "mirror");
+                        toast("下载通道已切：" + BrowserModule.channelLabel(NextHomeActivity.this));
+                        refreshHome();
+                    }
+                });
+        urow.addView(checkBtn, weightLp());
+        urow.addView(channelBtn, weightLp());
+        body.addView(urow, matchWrap());
     }
 
     private void section(LinearLayout col, final String id, String title, SectionBody body) {
@@ -884,6 +903,8 @@ public class NextHomeActivity extends Activity {
         });
         head.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
         head.setTextSize(16);
+        head.setMinHeight(dp(52));
+        head.setMinimumHeight(dp(52));
         head.setTypeface(null, Typeface.BOLD);
         col.addView(head, matchWrap());
         if (open) {
@@ -905,12 +926,7 @@ public class NextHomeActivity extends Activity {
     }
 
     private void fillDeploy(LinearLayout body) {
-        Button deploy = plainButton(deployActive ? "一键部署进行中…" : "一键部署",
-                new View.OnClickListener() {
-                    public void onClick(View v) { if (!deployActive) startDeploy(); }
-                });
-        deploy.setTextSize(16);
-        body.addView(deploy, matchWrap());
+        body.addView(text("一键部署在首页快捷操作；这里逐项看权限状态，未开启点行去开。", 13, MUTED, false));
         String sysState = strOld("ShizukuShell", "stateText",
                 new Class<?>[]{Context.class}, new Object[]{this});
         int nl = sysState.indexOf("\nid");
@@ -1005,15 +1021,41 @@ public class NextHomeActivity extends Activity {
         body.addView(r2, matchWrap());
     }
 
+    private Button iconBtn(String icon, int fg, int bg, View.OnClickListener l) {
+        Button b = btn();
+        b.setText(icon);
+        b.setTextSize(17);
+        b.setTextColor(fg);
+        b.setBackground(rounded(bg, 12));
+        b.setMinWidth(dp(42));
+        b.setMinimumWidth(dp(42));
+        b.setMinHeight(dp(42));
+        b.setMinimumHeight(dp(42));
+        b.setPadding(0, 0, 0, dp(2));
+        b.setOnClickListener(l);
+        return b;
+    }
+
+    private LinearLayout.LayoutParams iconLp() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = dp(6);
+        return lp;
+    }
+
     private Button smallBtn(String label, View.OnClickListener l) {
-        Button b = new Button(this);
+        Button b = btn();
         b.setText(label);
         b.setTextSize(13);
-        b.setAllCaps(false);
-        b.setPadding(dp(4), dp(2), dp(4), dp(2));
-        b.setMinHeight(dp(38));
-        b.setMinimumHeight(dp(38));
+        b.setMinHeight(dp(44));
+        b.setMinimumHeight(dp(44));
+        b.setPadding(dp(6), dp(4), dp(6), dp(4));
         b.setOnClickListener(l);
+        LinearLayout.LayoutParams lp = matchWrap();
+        lp.topMargin = dp(6);
+        lp.bottomMargin = dp(2);
+        b.setLayoutParams(lp);
         return b;
     }
 
@@ -1062,13 +1104,13 @@ public class NextHomeActivity extends Activity {
         }
         LinearLayout tsrow = new LinearLayout(this);
         tsrow.setOrientation(LinearLayout.HORIZONTAL);
-        Button tsLogin = new Button(this);
+        Button tsLogin = btn();
         tsLogin.setText("Tailscale 登录");
         tsLogin.setAllCaps(false);
         tsLogin.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { startTailscaleLogin(); }
         });
-        Button tsLogout = new Button(this);
+        Button tsLogout = btn();
         tsLogout.setText("Tailscale 退出");
         tsLogout.setAllCaps(false);
         tsLogout.setOnClickListener(new View.OnClickListener() {
@@ -1097,7 +1139,7 @@ public class NextHomeActivity extends Activity {
                         ? "已开 · " + ("full".equals(Prefs.publicTier(this)) ? "全权" : "只读")
                         + " · 配对码 " + strOld("Prefs", "pairingCode",
                                 new Class<?>[]{Context.class}, new Object[]{this})
-                        : "已关（首页开关）"), 14, MUTED, false));
+                        : "已关（设置页常用开关）"), 14, MUTED, false));
 
         divider(body);
 
@@ -1108,19 +1150,19 @@ public class NextHomeActivity extends Activity {
                         new Class<?>[]{String.class}, new Object[]{key}) + "）"), 13, MUTED, false));
         LinearLayout krow = new LinearLayout(this);
         krow.setOrientation(LinearLayout.HORIZONTAL);
-        Button copyKey = new Button(this);
+        Button copyKey = btn();
         copyKey.setText("复制 Key");
         copyKey.setAllCaps(false);
         copyKey.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { copyText("muse-agent-key", key); toast("Agent Key 已复制"); }
         });
-        Button showKey = new Button(this);
+        Button showKey = btn();
         showKey.setText(keyShown ? "隐藏 Key" : "显示 Key");
         showKey.setAllCaps(false);
         showKey.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { keyShown = !keyShown; showTab(2); }
         });
-        Button resetKey = new Button(this);
+        Button resetKey = btn();
         resetKey.setText("重置 Key");
         resetKey.setAllCaps(false);
         resetKey.setOnClickListener(new View.OnClickListener() {
@@ -1148,12 +1190,12 @@ public class NextHomeActivity extends Activity {
         body.addView(text("复制后粘贴发给智能体即可（含 Key，别发给无关的人）", 12, MUTED, false));
         divider(body);
 
-        final EditText relayEdit = new EditText(this);
+        final EditText relayEdit = edit();
         relayEdit.setHint("中转平台地址 https://…");
         relayEdit.setSingleLine(true);
         relayEdit.setText(Prefs.baseUrl(this));
         body.addView(relayEdit, matchWrap());
-        final EditText keyEdit = new EditText(this);
+        final EditText keyEdit = edit();
         keyEdit.setHint("Agent Key（留空不更换）");
         keyEdit.setSingleLine(true);
         body.addView(keyEdit, matchWrap());
@@ -1229,6 +1271,7 @@ public class NextHomeActivity extends Activity {
         TextView tv = text(title, 16, INK, false);
         row.addView(tv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Switch sw = new Switch(this);
+        styleSwitch(sw);
         sw.setChecked(checked);
         sw.setOnCheckedChangeListener(listener);
         row.addView(sw);
@@ -1261,7 +1304,7 @@ public class NextHomeActivity extends Activity {
     }
 
     private void newTokenDialog() {
-        final EditText edit = new EditText(this);
+        final EditText edit = edit();
         edit.setHint("agent 名称，如 DSH / Eta");
         new AlertDialog.Builder(this).setTitle("新建 agent 令牌").setView(edit)
                 .setPositiveButton("全权", new DialogInterface.OnClickListener() {
@@ -1357,14 +1400,14 @@ public class NextHomeActivity extends Activity {
         String cur = getScriptPolicy();
         for (int i = 0; i < 3; i++) {
             final String val = opts[i][0];
-            Button b = new Button(this);
+            Button b = btn();
             b.setText(opts[i][1]);
             b.setTextSize(15);
             b.setAllCaps(false);
             boolean sel = val.equals(cur);
             b.setTextColor(INK);
             b.setTextColor(sel ? Color.WHITE : INK);
-            b.setBackground(rounded(sel ? ACCENT : 0xFFEDEDF0, 12));
+            b.setBackground(rounded(sel ? ACCENT : BTN_BG, 12));
             b.setOnClickListener(new View.OnClickListener() {
                 public void onClick(View v) {
                     setScriptPolicy(val);
@@ -1393,19 +1436,19 @@ public class NextHomeActivity extends Activity {
                     14, INK, false));
             LinearLayout r = new LinearLayout(this);
             r.setOrientation(LinearLayout.HORIZONTAL);
-            Button ok = new Button(this);
+            Button ok = btn();
             ok.setText("批准");
             ok.setAllCaps(false);
             ok.setTextColor(Color.WHITE);
-            ok.setBackgroundColor(OK);
+            ok.setBackground(rounded(OK, 14));
             ok.setOnClickListener(new View.OnClickListener() {
                 public void onClick(View v) { toast(decideScript(id, true) ? "已批准" : "批准失败"); showTab(2); }
             });
-            Button no = new Button(this);
+            Button no = btn();
             no.setText("拒绝");
             no.setAllCaps(false);
             no.setTextColor(Color.WHITE);
-            no.setBackgroundColor(BAD);
+            no.setBackground(rounded(BAD, 14));
             no.setOnClickListener(new View.OnClickListener() {
                 public void onClick(View v) { toast(decideScript(id, false) ? "已拒绝" : "拒绝失败"); showTab(2); }
             });
@@ -1421,8 +1464,9 @@ public class NextHomeActivity extends Activity {
         if (manifests == null || manifests.length() == 0) {
             body.addView(text("暂无插件，可在下方粘贴第三方插件 zip 地址安装", 14, MUTED, false));
         } else {
-            // 紧凑列表：一行一个插件（名字+状态+小按钮），不占屏；说明点「改」看
-            body.addView(text("共 " + manifests.length() + " 个插件", 13, MUTED, false));
+            // 一行一个插件（JJ 2027-01-01）：状态圆点+明显开关+一个图标按钮，
+            // 运行/修改/卸载收进图标菜单，不再四个按钮挤一行
+            body.addView(text("共 " + manifests.length() + " 个插件 · ⏻ 绿=启用 灰=停用", 13, MUTED, false));
             for (int i = 0; i < manifests.length(); i++) {
                 JSONObject o = manifests.optJSONObject(i);
                 if (o == null) continue;
@@ -1431,34 +1475,46 @@ public class NextHomeActivity extends Activity {
                 LinearLayout r = new LinearLayout(this);
                 r.setOrientation(LinearLayout.HORIZONTAL);
                 r.setGravity(Gravity.CENTER_VERTICAL);
-                r.setPadding(0, dp(2), 0, dp(2));
-                TextView tv = text(name + " v" + o.optString("version")
-                        + (enabled ? " · 启用" : " · 停用"), 13,
-                        enabled ? INK : MUTED, false);
+                r.setPadding(dp(4), dp(6), dp(4), dp(6));
+                TextView dot = text("●", 13, enabled ? OK : 0xFFC9C9D1, false);
+                dot.setPadding(0, 0, dp(8), 0);
+                r.addView(dot);
+                LinearLayout texts = new LinearLayout(this);
+                texts.setOrientation(LinearLayout.VERTICAL);
+                TextView tv = text(name + " v" + o.optString("version"), 15,
+                        enabled ? INK : MUTED, enabled);
                 tv.setSingleLine(true);
                 tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                r.addView(tv, new LinearLayout.LayoutParams(0,
-                        ViewGroup.LayoutParams.WRAP_CONTENT, 1.6f));
-                String[] labels = {"运行", enabled ? "关闭" : "打开", "改", "删"};
-                for (int j = 0; j < 4; j++) {
-                    final int act = j;
-                    Button b = new Button(this);
-                    b.setText(labels[j]);
-                    b.setTextSize(12);
-                    b.setAllCaps(false);
-                    b.setPadding(dp(2), 0, dp(2), 0);
-                    b.setMinHeight(dp(36));
-                    b.setMinimumHeight(dp(36));
-                    b.setOnClickListener(new View.OnClickListener() {
-                        public void onClick(View v) { pluginAction(name, enabled, act); }
-                    });
-                    r.addView(b, new LinearLayout.LayoutParams(0,
-                            ViewGroup.LayoutParams.WRAP_CONTENT, 0.55f));
-                }
+                texts.addView(tv);
+                texts.addView(text(enabled ? "已启用" : "已停用", 12,
+                        enabled ? OK : MUTED, false));
+                r.addView(texts, new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                // 开关状态一个电源图标：绿底=已启用，灰底=已停用，点它切换（JJ 2027-01-01）
+                Button power = iconBtn("⏻", enabled ? OK : MUTED,
+                        enabled ? 0xFFE3F4E8 : BTN_BG, new View.OnClickListener() {
+                            public void onClick(View v) {
+                                toast(strOld("PluginManager", "setEnabled",
+                                        new Class<?>[]{Context.class, String.class, boolean.class},
+                                        new Object[]{NextHomeActivity.this, name, !enabled}));
+                                showTab(2);
+                            }
+                        });
+                r.addView(power, iconLp());
+                r.addView(iconBtn("▶", ACCENT, ACCENT_SOFT, new View.OnClickListener() {
+                    public void onClick(View v) { pluginAction(name, enabled, 0); }
+                }), iconLp());
+                r.addView(iconBtn("✎", INK, BTN_BG, new View.OnClickListener() {
+                    public void onClick(View v) { pluginAction(name, enabled, 2); }
+                }), iconLp());
+                r.addView(iconBtn("🗑", BAD, 0xFFFBE7E7, new View.OnClickListener() {
+                    public void onClick(View v) { pluginAction(name, enabled, 3); }
+                }), iconLp());
                 body.addView(r, matchWrap());
+                if (i < manifests.length() - 1) divider(body);
             }
         }
-        final EditText urlEdit = new EditText(this);
+        final EditText urlEdit = edit();
         urlEdit.setHint("第三方插件 zip 地址 https://…");
         urlEdit.setSingleLine(true);
         body.addView(urlEdit, matchWrap());
@@ -1594,7 +1650,7 @@ public class NextHomeActivity extends Activity {
     }
 
     private EditText editField(LinearLayout parent, String hint, String value) {
-        EditText e = new EditText(this);
+        EditText e = edit();
         e.setHint(hint);
         e.setSingleLine(true);
         e.setText(value == null ? "" : value);
@@ -1636,12 +1692,12 @@ public class NextHomeActivity extends Activity {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(20), dp(8), dp(20), 0);
         box.addView(text("无预置密码，请自己设置（至少 6 位），只存本机，忘了只能清数据重设。", 14, MUTED, false));
-        final EditText edit1 = new EditText(this);
+        final EditText edit1 = edit();
         edit1.setHint("设置管理员密码");
         edit1.setSingleLine(true);
         edit1.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         box.addView(edit1);
-        final EditText edit2 = new EditText(this);
+        final EditText edit2 = edit();
         edit2.setHint("再输入一次确认");
         edit2.setSingleLine(true);
         edit2.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
@@ -1649,12 +1705,12 @@ public class NextHomeActivity extends Activity {
         final CheckBox atCheck = new CheckBox(this);
         atCheck.setText("同时开启防盗（远程解锁+输错拍照，默认关）");
         box.addView(atCheck);
-        final EditText atKey = new EditText(this);
+        final EditText atKey = edit();
         atKey.setHint("防盗远程密钥（自己设，至少6位）");
         atKey.setSingleLine(true);
         atKey.setVisibility(View.GONE);
         box.addView(atKey);
-        final EditText atUrl = new EditText(this);
+        final EditText atUrl = edit();
         atUrl.setHint("照片发送地址（你自己的 https://…）");
         atUrl.setSingleLine(true);
         atUrl.setVisibility(View.GONE);
@@ -1749,16 +1805,16 @@ public class NextHomeActivity extends Activity {
         box.setPadding(dp(20), dp(8), dp(20), 0);
         box.addView(text("防盗防丢：输错管理员密码自动前置拍照，照片只发你绑定的地址；"
                 + "远程解锁须你自己的远程密钥/Agent Key。默认关。", 14, MUTED, false));
-        final EditText pwEdit = new EditText(this);
+        final EditText pwEdit = edit();
         pwEdit.setHint("管理员密码（确认）");
         pwEdit.setSingleLine(true);
         pwEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         box.addView(pwEdit);
-        final EditText keyEdit = new EditText(this);
+        final EditText keyEdit = edit();
         keyEdit.setHint("远程密钥（自己设，至少6位）");
         keyEdit.setSingleLine(true);
         box.addView(keyEdit);
-        final EditText urlEdit = new EditText(this);
+        final EditText urlEdit = edit();
         urlEdit.setHint("照片发送地址（你自己的 https://…）");
         urlEdit.setSingleLine(true);
         Object curUrl = callOld("LockManager", "antiTheftUrl",
@@ -1843,7 +1899,7 @@ public class NextHomeActivity extends Activity {
         box.setPadding(dp(20), dp(8), dp(20), 0);
         TextView warn = text("输错多次将暂时锁定", 14, BAD, true);
         box.addView(warn);
-        final EditText edit = new EditText(this);
+        final EditText edit = edit();
         edit.setHint("管理员密码");
         edit.setSingleLine(true);
         edit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
@@ -2645,6 +2701,7 @@ public class NextHomeActivity extends Activity {
         row.addView(texts, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Switch sw = new Switch(this);
+        styleSwitch(sw);
         sw.setScaleX(1.35f);
         sw.setScaleY(1.35f);
         sw.setOnCheckedChangeListener(listener);
@@ -2653,14 +2710,65 @@ public class NextHomeActivity extends Activity {
         return sw;
     }
 
-    private Button plainButton(String label, View.OnClickListener listener) {
+    private LinearLayout.LayoutParams weightLp() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp.leftMargin = dp(3);
+        lp.rightMargin = dp(3);
+        return lp;
+    }
+
+    /** 全界面统一按钮：浅灰底、14dp 圆角、48dp 高（主按钮紫底白字）。 */
+    private Button btn() {
         Button b = new Button(this);
+        b.setAllCaps(false);
+        b.setTextSize(15);
+        b.setTextColor(INK);
+        b.setGravity(Gravity.CENTER);
+        b.setMinHeight(dp(48));
+        b.setMinimumHeight(dp(48));
+        b.setPadding(dp(10), dp(6), dp(10), dp(6));
+        b.setBackground(rounded(BTN_BG, 14));
+        b.setStateListAnimator(null);
+        return b;
+    }
+
+    /** 全界面统一输入框：白底、14dp 圆角、浅边框。 */
+    private EditText edit() {
+        EditText e = new EditText(this);
+        e.setTextSize(15);
+        e.setTextColor(INK);
+        e.setHintTextColor(MUTED);
+        e.setMinHeight(dp(48));
+        e.setPadding(dp(12), dp(8), dp(12), dp(8));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.WHITE);
+        bg.setCornerRadius(dp(14));
+        bg.setStroke(1, LINE);
+        e.setBackground(bg);
+        LinearLayout.LayoutParams lp = matchWrap();
+        lp.topMargin = dp(6);
+        lp.bottomMargin = dp(2);
+        e.setLayoutParams(lp);
+        return e;
+    }
+
+    private void styleSwitch(Switch sw) {
+        int[][] states = {{android.R.attr.state_checked}, {}};
+        sw.setThumbTintList(new android.content.res.ColorStateList(states,
+                new int[]{Color.WHITE, Color.WHITE}));
+        sw.setTrackTintList(new android.content.res.ColorStateList(states,
+                new int[]{ACCENT, 0xFFC9C9D1}));
+    }
+
+    private Button plainButton(String label, View.OnClickListener listener) {
+        Button b = btn();
         b.setText(label);
         b.setTextSize(15);
         b.setAllCaps(false);
         b.setTextColor(INK);
         b.setGravity(Gravity.CENTER);
-        b.setBackground(rounded(0xFFEDEDF0, 14));
+        b.setBackground(rounded(BTN_BG, 14));
         b.setOnClickListener(listener);
         LinearLayout.LayoutParams lp = matchWrap();
         lp.topMargin = dp(6);
