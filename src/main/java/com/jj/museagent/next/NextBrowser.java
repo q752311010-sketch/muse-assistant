@@ -100,7 +100,9 @@ public final class NextBrowser {
                 o.put("module_downloading", BrowserModule.isDownloading());
                 o.put("module_progress_pct", BrowserModule.downloadProgress());
                 o.put("module_state", BrowserModule.downloadState());
-                o.put("error", "engine_missing: 浏览器模块未装，browser_open 时"
+                o.put("error", BrowserModule.moduleInstalled(ctx)
+                        ? "browser_module_unreachable: 模块已装但 IPC 无回"
+                        : "engine_missing: 浏览器模块未装，browser_open 时"
                         + "助手自动下载校验并静默覆盖安装（不是 WebView 回退）");
                 return o.toString();
             }
@@ -333,6 +335,9 @@ public final class NextBrowser {
         };
         Intent i = new Intent("com.jj.musebrowser.BIND");
         i.setPackage("com.jj.musebrowser");
+        // 冷启动拉不起的真因是小米自启未放行，已在安装后授 appops
+        // （BrowserModule.silentInstall）；bind 标志勿加，真机实测
+        // FLAG_INCLUDE_STOPPED_PACKAGES/BIND_IMPORTANT 反而 bind 无回。
         boolean ok = false;
         try {
             ok = ctx.getApplicationContext().bindService(

@@ -1,0 +1,22 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>八卦浑天仪动态图标</title><style>body{margin:0;background:#000;display:grid;place-items:center;min-height:100vh}canvas{width:min(100vw,100vh);height:auto;display:block}</style></head><body><canvas id="c" width="640" height="640"></canvas><script>
+const cv=document.getElementById('c'),x=cv.getContext('2d');let t=0;
+const G=[[1,1,1],[1,1,0],[1,0,1],[1,0,0],[0,0,0],[0,0,1],[0,1,0],[0,1,1]];
+function tri(r,a,g){for(let j=0;j<3;j++){let rr=r+j*22,b=!g[j],h=.145;let segs=b?[[-h,-.035],[.035,h]]:[[-h,h]];x.strokeStyle='#fff';x.lineWidth=13;x.lineCap='butt';segs.forEach(s=>{x.beginPath();x.moveTo(rr*Math.cos(a+s[0]),rr*Math.sin(a+s[0]));x.lineTo(rr*Math.cos(a+s[1]),rr*Math.sin(a+s[1]));x.stroke()})}}
+function ring(rot,tilt,phase,hue,front){x.save();x.translate(320,320);x.rotate(rot);let ry=Math.abs(Math.sin(tilt))*305,N=120;
+for(let i=0;i<N;i++){let a1=i/N*Math.PI*2,a2=(i+1)/N*Math.PI*2;let p1={x:305*Math.cos(a1),y:ry*Math.sin(a1),z:Math.sin(a1)},p2={x:305*Math.cos(a2),y:ry*Math.sin(a2),z:Math.sin(a2)};let z=(p1.z+p2.z)/2;if(front?z<0:z>=0)continue;let d=(z+1)/2;
+x.strokeStyle=`hsla(${hue+i*3+t*60},100%,${40+d*35}%,${.3+d*.7})`;x.lineWidth=2+d*4;x.lineCap='round';x.shadowColor=`hsl(${hue+t*60},100%,65%)`;x.shadowBlur=d*16;
+x.beginPath();x.moveTo(p1.x,p1.y);x.lineTo(p2.x,p2.y);x.stroke();
+if(i%3===0){x.fillStyle=`hsla(${hue+i*3+t*60},100%,75%,${.35+d*.65})`;x.beginPath();x.arc(p1.x,p1.y,1+d*2.2,0,7);x.fill();}}
+let a=t*1.8+phase;if(front?Math.sin(a)>=0:Math.sin(a)<0){x.fillStyle='#fff';x.shadowBlur=16;x.beginPath();x.arc(305*Math.cos(a),ry*Math.sin(a),7,0,7);x.fill();}x.restore()}
+const R=[[0,0,0,0],[2.1,1.05,2,120],[4.2,2.1,4,240],[1.05,.52,1,60]];
+function draw(){t+=.012;x.clearRect(0,0,640,640);x.fillStyle='#000';x.fillRect(0,0,640,640);
+R.slice(0,3).forEach(e=>ring(t*0.9+e[0],t*0.9+e[1],e[2],e[3],false));x.shadowBlur=0;
+x.save();x.translate(320,320);x.rotate(-t*0.4);for(let i=0;i<8;i++)tri(222,i*Math.PI/4-Math.PI/2,G[i]);x.restore();
+x.save();x.translate(320,320);x.rotate(-t*0.85);let r=190;
+x.fillStyle='#fff';x.beginPath();x.arc(0,0,r,0,7);x.fill();
+x.fillStyle='#000';x.beginPath();x.arc(0,0,r,-Math.PI/2,Math.PI/2);x.arc(0,r/2,r/2,Math.PI/2,-Math.PI/2,true);x.arc(0,-r/2,r/2,Math.PI/2,-Math.PI/2,false);x.fill();
+x.fillStyle='#fff';x.beginPath();x.arc(0,-r/2,40,0,7);x.fill();
+x.fillStyle='#000';x.beginPath();x.arc(0,r/2,40,0,7);x.fill();
+x.strokeStyle='#888';x.lineWidth=2;x.beginPath();x.arc(0,0,r,0,7);x.stroke();x.restore();
+R.forEach(e=>ring(t*0.9+e[0],t*0.9+e[1],e[2],e[3],true));requestAnimationFrame(draw)}draw();
+</script></body></html>

@@ -17,8 +17,8 @@ android {
         applicationId 'com.jj.musebrowser'
         minSdk 28
         targetSdk 34
-        versionCode 1
-        versionName '1.0.0'
+        versionCode 12
+        versionName '1.0.11'
         ndk {
             abiFilters 'arm64-v8a'
         }
@@ -58,5 +58,6 @@ android {
 dependencies {
     implementation 'com.cefrium:cefrium-sdk-core:0.23.0'
     implementation 'com.cefrium:cefrium-native-codecs-arm64-v8a:0.23.0'
+    implementation 'com.google.zxing:core:3.5.3'
 }
 

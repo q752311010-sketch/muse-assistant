@@ -40,14 +40,20 @@ package com.jj.musebrowser;
  * 登录态：默认 profile 持久化（Cefrium 默认数据目录），多次 open 共享
  *   同一浏览器实例与 cookie；close_after=true 才关。
  */
+import android.app.Activity;
 import android.content.Context;
+import android.content.SharedPreferences;
+import android.widget.FrameLayout;
 import android.graphics.Bitmap;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Base64;
 import android.webkit.ValueCallback;
+import android.widget.Toast;
+import java.io.File;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -71,6 +77,63 @@ public final class Engine {
     private static volatile String lastUrl = "";
     private static volatile String lastTitle = "";
     private static volatile int lastProgress = 0;
+    private static volatile Object fgBrowser; // 前台界面浏览器（与后台离屏实例分开，共享 profile/登录态）
+    // 离屏帧缓存：Cefrium OSR 只有注册 RenderHandler 后才产帧回调
+    // onPaint；没注册时 captureBitmap 的 mPendingCapture 永远等不到帧
+    // （2027-01-01 真机截图超时主因）。注册后缓存最近帧，截图直接用。
+    private static volatile Bitmap lastFrame;
+    private static volatile long lastFrameAt;
+    private static volatile long frameCount;
+    private static volatile boolean renderHandlerSet;
+
+    private static void ensureRenderHandler() {
+        if (renderHandlerSet || browser == null) return;
+        try {
+            final Class<?> rhCls = Class.forName("com.cefrium.CefriumRenderHandler");
+            Object rh = Proxy.newProxyInstance(rhCls.getClassLoader(),
+                    new Class<?>[]{rhCls}, new InvocationHandler() {
+                        @Override public Object invoke(Object proxy, Method m, Object[] a) {
+                            if ("onPaint".equals(m.getName()) && a != null && a.length == 3) {
+                                try {
+                                    int w = ((Number) a[0]).intValue();
+                                    int h = ((Number) a[1]).intValue();
+                                    java.nio.ByteBuffer buf = (java.nio.ByteBuffer) a[2];
+                                    if (w > 0 && h > 0 && buf != null
+                                            && buf.capacity() >= w * h * 4) {
+                                        Bitmap bmp = Bitmap.createBitmap(w, h,
+                                                Bitmap.Config.ARGB_8888);
+                                        buf.rewind();
+                                        bmp.copyPixelsFromBuffer(buf);
+                                        lastFrame = bmp;
+                                        lastFrameAt = System.currentTimeMillis();
+                                        frameCount++;
+                                    }
+                                } catch (Throwable ignored) {}
+                            }
+                            Class<?> rt = m.getReturnType();
+                            if (rt == boolean.class) return Boolean.FALSE;
+                            if (rt == int.class) return Integer.valueOf(0);
+                            if (rt == long.class) return Long.valueOf(0);
+                            if (rt == float.class) return Float.valueOf(0);
+                            if (rt == double.class) return Double.valueOf(0);
+                            return null;
+                        }
+                    });
+            invoke(browser, "setRenderHandler", new Class<?>[]{rhCls}, rh);
+            renderHandlerSet = true;
+        } catch (Throwable t) {
+            lastError = "setRenderHandler failed: " + unwrap(t);
+        }
+    }
+    // 前台模式：默认手机版（手机 UA+正常缩放，登录框不变形）；
+    // 电脑版=桌面 UA+缩小缩放适配手机宽，扫码登录等桌面站功能靠它。
+    private static final String UA_MOBILE =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
+        + "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+    private static final String UA_DESKTOP =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        + "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    private static volatile boolean fgDesktop = false;
 
     // -------------------------------------------------------------- 入口
 
@@ -111,8 +174,12 @@ public final class Engine {
                                 Object u = invoke(b, "getUrl");
                                 Object t = invoke(b, "getTitle");
                                 Object p = invoke(b, "getProgress");
-                                lastUrl = u == null ? "" : String.valueOf(u);
-                                lastTitle = t == null ? "" : String.valueOf(t);
+                                // 实测 Cefrium getUrl/getTitle 恒空，以 open/eval
+                                // 的 JS location/title 缓存为准，不被空值覆盖。
+                                if (u != null && !String.valueOf(u).isEmpty())
+                                    lastUrl = String.valueOf(u);
+                                if (t != null && !String.valueOf(t).isEmpty())
+                                    lastTitle = String.valueOf(t);
                                 lastProgress = p instanceof Number
                                         ? ((Number) p).intValue() : 0;
                                 snap.put("url", lastUrl);
@@ -145,6 +212,7 @@ public final class Engine {
                 }
             }
             if (lastError != null) o.put("last_error", lastError);
+            o.put("frames", frameCount);
             o.put("ok", true);
         } catch (Throwable t) {
             putErr(o, t);
@@ -180,7 +248,10 @@ public final class Engine {
             final String fUrl = url;
             final int fW = width, fH = height;
 
-            // 初始化 + 建浏览器 + 加载，全部主线程
+            // 初始化 + 建浏览器 + 加载，全部主线程。总时长以 timeoutMs 为界，
+            // 不再叠加多轮等待（旧版 getUrl 恒空 -> 等满两轮+eval，远超
+            // 助手 IPC 等待，报调用无回；2027-01-01 真机实测）。
+            long deadline = System.currentTimeMillis() + timeoutMs;
             runOnMain(new Runnable() {
                 @Override public void run() {
                     try {
@@ -195,78 +266,121 @@ public final class Engine {
                                 || Boolean.TRUE.equals(invoke(browser, "isClosed"))) {
                             browser = browserCls.getConstructor(int.class, int.class)
                                     .newInstance(fW, fH);
+                            renderHandlerSet = false;
+                            lastFrame = null;
                         } else {
                             invoke(browser, "setSize", new Class<?>[]{int.class, int.class},
                                     fW, fH);
                         }
+                        // 离屏实例默认页面不可见：Chromium 节流渲染/rAF，
+                        // 抖音等 SPA 不水合（innerText 空）、不产帧，
+                        // captureBitmap 等 onPaint 永远等不到（2027-01-01
+                        // 真机截图超时根因之一）。设可见+静音再加载。
+                        try { invoke(browser, "setPageVisible",
+                                new Class<?>[]{boolean.class}, true); }
+                        catch (Throwable ignored) {}
+                        try { invoke(browser, "setAudioMuted",
+                                new Class<?>[]{boolean.class}, true); }
+                        catch (Throwable ignored) {}
+                        ensureRenderHandler();
                         invoke(browser, "loadUrl", new Class<?>[]{String.class}, fUrl);
                     } catch (Throwable t) {
                         throw new RuntimeException(unwrap(t));
                     }
                 }
-            }, timeoutMs);
+            }, Math.max(5000, deadline - System.currentTimeMillis()));
 
-            // 等待加载完成：progress=100 且 url 已跳离 about:blank，或超时带现状返回
-            long deadline = System.currentTimeMillis() + timeoutMs;
             int progress = 0;
             String curUrl = "";
+            String curTitle = "";
+            boolean retried = false;
+            long loadStart = System.currentTimeMillis();
             while (System.currentTimeMillis() < deadline) {
-                Thread.sleep(250);
-                // 单次主线程读超时不中止整个 open：用上次值继续轮询到 deadline
-                Object p = callOnMainOr("getProgress", 3000, Integer.valueOf(progress));
+                Thread.sleep(400);
+                Object p = callOnMainOr("getProgress", 2000, Integer.valueOf(progress));
                 progress = p instanceof Number ? ((Number) p).intValue() : progress;
-                Object u = callOnMainOr("getUrl", 3000, curUrl);
-                curUrl = u == null ? curUrl : String.valueOf(u);
                 lastProgress = progress;
-                lastUrl = curUrl;
-                if (progress >= 100 && !curUrl.isEmpty()
-                        && !"about:blank".equals(curUrl)) break;
-            }
-            if ("about:blank".equals(curUrl) || curUrl.isEmpty()) {
-                // 虚拟机首开常停 about:blank：重发 loadUrl 再等一轮
-                final String retryUrl = url;
-                try { runOnMain(new Runnable(){ public void run(){
-                    try { invoke(browser, "loadUrl", new Class<?>[]{String.class}, retryUrl); }
-                    catch (Throwable ignored) {}
-                }}, 5000); } catch (Throwable ignored) {}
-                long dl2 = System.currentTimeMillis() + Math.min(timeoutMs, 20000);
-                while (System.currentTimeMillis() < dl2) {
-                    Thread.sleep(300);
-                    Object u2 = callOnMainOr("getUrl", 3000, curUrl);
-                    curUrl = u2 == null ? curUrl : String.valueOf(u2);
-                    Object p2 = callOnMainOr("getProgress", 3000, Integer.valueOf(progress));
-                    progress = p2 instanceof Number ? ((Number)p2).intValue() : progress;
-                    if (progress >= 100 && !curUrl.isEmpty() && !"about:blank".equals(curUrl)) break;
+                // 以 JS location.href 为准（getUrl 实测恒空）
+                try {
+                    String raw = evalJs("(function(){return JSON.stringify("
+                            + "{url:location.href,title:document.title});})()", 3000);
+                    JSONObject pg = new JSONObject(raw);
+                    curUrl = pg.optString("url", curUrl);
+                    curTitle = pg.optString("title", curTitle);
+                } catch (Throwable ignored) {}
+                if (!curUrl.isEmpty() && !"about:blank".equals(curUrl)
+                        && progress >= 100) break;
+                if (!retried && "about:blank".equals(curUrl)
+                        && System.currentTimeMillis() - loadStart > 8000
+                        && deadline - System.currentTimeMillis() > 8000) {
+                    retried = true;
+                    final String retryUrl = url;
+                    try { runOnMain(new Runnable(){ public void run(){
+                        try { invoke(browser, "loadUrl",
+                                new Class<?>[]{String.class}, retryUrl); }
+                        catch (Throwable ignored) {}
+                    }}, 3000); } catch (Throwable ignored) {}
                 }
             }
-            Thread.sleep(600); // 给首屏 JS/DOM 一点时间
-
+            boolean loaded = !curUrl.isEmpty()
+                    && !"about:blank".equals(curUrl) && progress >= 100;
+            // SPA 水合等待：progress=100 时抖音等页面正文可能还没渲染
+            // （innerText 空）。要截图/正文时最多再等 6 秒轮询正文长度，
+            // 期间 eval 活动也防小米冻结渲染子进程。
+            if (loaded && (wantShot || textLimit > 0)) {
+                long renderDeadline = System.currentTimeMillis() + 6000;
+                while (System.currentTimeMillis() < renderDeadline) {
+                    try {
+                        String raw = evalJs("(function(){return JSON.stringify("
+                                + "{n:(document.body?document.body.innerText:'').length,"
+                                + "c:document.body?document.body.childElementCount:0,"
+                                + "v:document.visibilityState});})()", 3000);
+                        JSONObject pg = new JSONObject(raw);
+                        if (pg.optInt("n", 0) > 0 || pg.optInt("c", 0) > 3) break;
+                    } catch (Throwable ignored) { break; }
+                    Thread.sleep(600);
+                }
+            }
+            if (!curUrl.isEmpty()) lastUrl = curUrl;
+            if (!curTitle.isEmpty()) lastTitle = curTitle;
             o.put("url", curUrl);
-            Object title = callOnMainOr("getTitle", 5000, lastTitle);
-            lastTitle = title == null ? "" : String.valueOf(title);
-            o.put("title", lastTitle);
+            o.put("title", curTitle);
             o.put("progress", progress);
-            o.put("loaded", progress >= 100);
+            o.put("loaded", loaded);
 
-            if (textLimit > 0) {
+            if (textLimit > 0 && loaded) {
                 String js = "(function(){try{return JSON.stringify({title:document.title,"
                         + "url:location.href,text:(document.body?document.body.innerText:'')"
                         + ".slice(0," + textLimit + ")});}catch(e){return 'ERR:'+e;}})()";
-                String raw = evalJs(js, Math.min(timeoutMs, 15000));
-                String text = raw;
                 try {
-                    JSONObject page = new JSONObject(raw);
-                    text = page.optString("text", raw);
-                    if (page.has("title")) o.put("title", page.optString("title"));
-                    if (page.has("url")) o.put("url", page.optString("url"));
-                } catch (Exception notJson) { /* raw 即文本 */ }
-                o.put("text", text == null ? "" : text);
+                    String raw = evalJs(js, 6000);
+                    String text = raw;
+                    try {
+                        JSONObject page = new JSONObject(raw);
+                        text = page.optString("text", raw);
+                        if (page.has("title")) {
+                            o.put("title", page.optString("title"));
+                            lastTitle = page.optString("title");
+                        }
+                        if (page.has("url")) {
+                            o.put("url", page.optString("url"));
+                            lastUrl = page.optString("url");
+                        }
+                    } catch (Exception notJson) { /* raw 即文本 */ }
+                    o.put("text", text == null ? "" : text);
+                } catch (Throwable e) {
+                    o.put("text_error", String.valueOf(unwrap(e)));
+                }
             }
 
             if (wantShot) {
                 String b64 = capturePngBase64(Math.min(timeoutMs, 15000));
                 if (b64 != null) o.put("screenshot_png_base64", b64);
-                else o.put("screenshot_error", "captureBitmap 超时或返回空");
+                else o.put("screenshot_error", "captureBitmap 超时或返回空 frames="
+                        + frameCount + " last_frame_age_ms="
+                        + (lastFrameAt == 0 ? -1
+                           : System.currentTimeMillis() - lastFrameAt));
+                o.put("frames", frameCount);
             }
 
             if (closeAfter) {
@@ -289,6 +403,444 @@ public final class Engine {
             putErr(o, t);
         }
         return o.toString();
+    }
+
+    /** 在当前页面执行 JS（抖音代管 com.jj.douyinagent 经 IPC 调用）。
+     *  args: js(必填), timeout_ms(默认15000)。返回 {ok,result}。
+     *  页面没打开时报错，不自动开新页（防重复开关浏览器）。 */
+    public static synchronized String eval(Context ctx, JSONObject args) {
+        JSONObject o = new JSONObject();
+        try {
+            if (browser == null) throw new IllegalStateException("no_page: 先 open 打开页面");
+            String js = args == null ? "" : args.optString("js", "");
+            if (js.isEmpty()) throw new IllegalArgumentException("缺少 js");
+            long timeoutMs = clamp(args.optLong("timeout_ms", 15000), 3000, 60000);
+            String r = evalJs(js, timeoutMs);
+            o.put("ok", true);
+            o.put("result", r == null ? "" : r);
+            Object u = callOnMainOr("getUrl", 3000, lastUrl);
+            o.put("url", u == null ? lastUrl : String.valueOf(u));
+        } catch (Throwable t) {
+            putErr(o, t);
+        }
+        return o.toString();
+    }
+
+
+    // -------------------------------------------------------------- 前台界面
+
+    public static String lastUrl() { return lastUrl; }
+    public static String lastTitle() { return lastTitle; }
+
+    /** 前台打开：主线程调用，返回可加入 Activity 的容器。url 为空用上次页面。 */
+    public static FrameLayout openForeground(Activity act, String url) throws Exception {
+        Class<?> cef = loadCefrium();
+        if (cef == null) throw new IllegalStateException("engine_missing");
+        Boolean inited = (Boolean) cef.getMethod("initialize", Context.class)
+                .invoke(null, act.getApplicationContext());
+        if (!Boolean.TRUE.equals(inited)
+                && !Boolean.TRUE.equals(cef.getMethod("isInitialized").invoke(null))) {
+            throw new IllegalStateException("Cefrium.initialize 返回 false");
+        }
+        if (fgBrowser == null || Boolean.TRUE.equals(invoke(fgBrowser, "isClosed"))) {
+            fgBrowser = browserCls.getMethod("createWithSurface", Activity.class)
+                    .invoke(null, act);
+        }
+        FrameLayout container = (FrameLayout) invoke(fgBrowser, "getSurfaceContainer");
+        if (container == null) throw new IllegalStateException("getSurfaceContainer 返回空");
+        String target = url == null ? "" : url.trim();
+        if ("null".equals(target)) target = "";
+        if (target.isEmpty()) target = lastUrl;
+        if (target.isEmpty() || "null".equals(target)) target = "https://www.bing.com";
+        if (!target.contains("://")) target = "https://" + target;
+        fgDesktop = prefs(act).getBoolean("desktop", false);
+        applyFgMode();
+        hookFgHistory(act);
+        hookFgDownload(act);
+        invoke(fgBrowser, "setPageVisible", new Class<?>[]{boolean.class}, true);
+        // 前台必须有声：后台实例为防打扰设了静音，前台打开时明确解除，
+        // 否则网页视频播放无声（JJ 2027-01-01 实测）。
+        try { invoke(fgBrowser, "setAudioMuted", new Class<?>[]{boolean.class}, false); }
+        catch (Throwable ignored) {}
+        if (!target.equals(lastUrl)) {
+            invoke(fgBrowser, "loadUrl", new Class<?>[]{String.class}, target);
+            lastUrl = target;
+        }
+        recordHistory(act, target, "");
+        return container;
+    }
+
+    private static volatile Context fgCtx;
+    private static SharedPreferences prefs(Context ctx) {
+        return ctx.getApplicationContext()
+                .getSharedPreferences("browser_fg", Context.MODE_PRIVATE);
+    }
+    private static void applyFgMode() {
+        if (fgBrowser == null) return;
+        try {
+            invoke(fgBrowser, "setUserAgentOverride", new Class<?>[]{String.class},
+                    fgDesktop ? UA_DESKTOP : UA_MOBILE);
+            // 电脑版缩小到手机宽内完整显示（登录框不裁切）；手机版正常大小
+            invoke(fgBrowser, "setZoomLevel", new Class<?>[]{double.class},
+                    fgDesktop ? -4.0 : 0.0);
+            invoke(fgBrowser, "setPinchToZoomEnabled", new Class<?>[]{boolean.class}, true);
+        } catch (Throwable ignored) {}
+    }
+    public static boolean fgIsDesktop() { return fgDesktop; }
+    /** 切换电脑版/手机版：换 UA+缩放后重载当前页 1 次。 */
+    public static void fgSetDesktop(Context ctx, boolean desktop) {
+        fgDesktop = desktop;
+        prefs(ctx).edit().putBoolean("desktop", desktop).apply();
+        applyFgMode();
+        fgCall("reload");
+    }
+    /** 前台页面执行 JS（扫码登录点「登录/扫码登录」用，用户主动触发）。 */
+    public static void fgEval(String js) {
+        if (fgBrowser == null || js == null) return;
+        try { invoke(fgBrowser, "evaluateJavaScript", new Class<?>[]{String.class}, js); }
+        catch (Throwable ignored) {}
+    }
+    /** 前台页面执行 JS 并回调结果（Cookie 读取/密码抓取填充用）。主线程调用。 */
+    public static void fgEval(String js, final ValueCallback<String> cb) {
+        if (fgBrowser == null || js == null) {
+            if (cb != null) cb.onReceiveValue("");
+            return;
+        }
+        try {
+            ValueCallback<String> wrap = new ValueCallback<String>() {
+                public void onReceiveValue(String v) {
+                    String out = v == null ? "" : v;
+                    if (out.length() >= 2 && out.charAt(0) == '"') {
+                        try {
+                            out = new JSONObject("{\"v\":" + out + "}")
+                                    .optString("v", out);
+                        } catch (Throwable ignored) {}
+                    }
+                    if (cb != null) cb.onReceiveValue(out);
+                }
+            };
+            invoke(fgBrowser, "evaluateJavaScript",
+                    new Class<?>[]{String.class, ValueCallback.class}, js, wrap);
+        } catch (Throwable t) {
+            if (cb != null) cb.onReceiveValue("");
+        }
+    }
+    /** 完整读取 Cookie（含 HttpOnly，Cefrium getCookies）。回调 header 字符串。 */
+    public static void fgGetCookies(final String url,
+            final ValueCallback<String> cb) {
+        final Object b = fgBrowser != null ? fgBrowser : browser;
+        if (b == null) { if (cb != null) cb.onReceiveValue(""); return; }
+        try {
+            Class<?> cc = Class.forName(
+                    "com.cefrium.CefriumBrowser$CookieCallback");
+            Object proxy = Proxy.newProxyInstance(cc.getClassLoader(),
+                    new Class<?>[]{cc}, new InvocationHandler() {
+                        public Object invoke(Object px, Method m, Object[] a) {
+                            if ("onCookies".equals(m.getName()) && a != null
+                                    && a.length > 0) {
+                                StringBuilder sb = new StringBuilder();
+                                try {
+                                    java.util.List<?> list =
+                                            (java.util.List<?>) a[0];
+                                    if (list != null) for (Object c : list) {
+                                        if (sb.length() > 0) sb.append("; ");
+                                        sb.append(c.getClass().getField("name").get(c))
+                                          .append('=')
+                                          .append(c.getClass().getField("value").get(c));
+                                    }
+                                } catch (Throwable ignored) {}
+                                if (cb != null) cb.onReceiveValue(sb.toString());
+                            }
+                            return null;
+                        }
+                    });
+            invoke(b, "getCookies", new Class<?>[]{String.class, cc},
+                    url == null || url.isEmpty() ? lastUrl : url, proxy);
+        } catch (Throwable t) {
+            if (cb != null) cb.onReceiveValue("");
+        }
+    }
+
+    /** IPC Cookie 自由调用：action=get/set/delete，url 默认当前页。
+     *  get 返回完整 Cookie（含 HttpOnly）header + 明细；set 传 cookie 串或 name/value。 */
+    public static synchronized String cookies(Context ctx, JSONObject args) {
+        JSONObject o = new JSONObject();
+        try {
+            final Object b = fgBrowser != null ? fgBrowser : browser;
+            if (b == null) throw new IllegalStateException("no_browser: 先 open 打开页面");
+            String action = args == null ? "get" : args.optString("action", "get");
+            String url = args == null ? "" : args.optString("url", "");
+            if (url.isEmpty()) url = lastUrl;
+            o.put("url", url);
+            if ("set".equals(action)) {
+                String cookie = args.optString("cookie", "");
+                int n = 0;
+                if (!cookie.isEmpty()) {
+                    for (String pair : cookie.split(";")) {
+                        int eq = pair.indexOf('=');
+                        if (eq <= 0) continue;
+                        String name = pair.substring(0, eq).trim();
+                        String value = pair.substring(eq + 1).trim();
+                        if (name.isEmpty()) continue;
+                        invoke(b, "setCookie",
+                                new Class<?>[]{String.class, String.class, String.class},
+                                url, name, value);
+                        n++;
+                    }
+                } else if (!args.optString("name", "").isEmpty()) {
+                    invoke(b, "setCookie",
+                            new Class<?>[]{String.class, String.class, String.class},
+                            url, args.optString("name"), args.optString("value", ""));
+                    n = 1;
+                }
+                invoke(b, "flushCookies");
+                o.put("ok", true); o.put("set", n);
+            } else if ("delete".equals(action)) {
+                invoke(b, "deleteCookies",
+                        new Class<?>[]{String.class, String.class},
+                        url, args.optString("name", ""));
+                invoke(b, "flushCookies");
+                o.put("ok", true);
+            } else {
+                final CountDownLatch latch = new CountDownLatch(1);
+                final AtomicReference<String> header = new AtomicReference<>("");
+                final AtomicReference<JSONArray> detail =
+                        new AtomicReference<>(new JSONArray());
+                final Class<?> cc = Class.forName(
+                        "com.cefrium.CefriumBrowser$CookieCallback");
+                final Object proxy = Proxy.newProxyInstance(cc.getClassLoader(),
+                        new Class<?>[]{cc}, new InvocationHandler() {
+                            public Object invoke(Object px, Method m, Object[] a) {
+                                if ("onCookies".equals(m.getName()) && a != null
+                                        && a.length > 0) {
+                                    StringBuilder sb = new StringBuilder();
+                                    JSONArray arr = new JSONArray();
+                                    try {
+                                        java.util.List<?> list =
+                                                (java.util.List<?>) a[0];
+                                        if (list != null) for (Object c : list) {
+                                            String name = String.valueOf(
+                                                    c.getClass().getField("name").get(c));
+                                            String value = String.valueOf(
+                                                    c.getClass().getField("value").get(c));
+                                            if (sb.length() > 0) sb.append("; ");
+                                            sb.append(name).append('=').append(value);
+                                            JSONObject one = new JSONObject();
+                                            one.put("name", name);
+                                            one.put("value", value);
+                                            one.put("domain", String.valueOf(
+                                                    c.getClass().getField("domain").get(c)));
+                                            one.put("path", String.valueOf(
+                                                    c.getClass().getField("path").get(c)));
+                                            one.put("secure", c.getClass()
+                                                    .getField("secure").getBoolean(c));
+                                            one.put("httpOnly", c.getClass()
+                                                    .getField("httpOnly").getBoolean(c));
+                                            arr.put(one);
+                                        }
+                                    } catch (Throwable ignored) {}
+                                    header.set(sb.toString());
+                                    detail.set(arr);
+                                    latch.countDown();
+                                }
+                                return null;
+                            }
+                        });
+                final String fUrl = url;
+                MAIN.post(new Runnable() { public void run() {
+                    try { invoke(b, "getCookies",
+                            new Class<?>[]{String.class, cc}, fUrl, proxy); }
+                    catch (Throwable t) { latch.countDown(); }
+                }});
+                latch.await(10, TimeUnit.SECONDS);
+                o.put("ok", true);
+                o.put("cookie", header.get());
+                o.put("cookies", detail.get());
+            }
+        } catch (Throwable t) {
+            putErr(o, t);
+        }
+        return o.toString();
+    }
+
+    /** 导入 Cookie 到当前站（Cefrium setCookie，含 HttpOnly 位置写入）。 */
+    public static void fgSetCookie(String url, String name, String value) {
+        if (fgBrowser == null) return;
+        try {
+            invoke(fgBrowser, "setCookie",
+                    new Class<?>[]{String.class, String.class, String.class},
+                    url, name, value);
+            invoke(fgBrowser, "flushCookies");
+        } catch (Throwable ignored) {}
+    }
+    public static void fgFlushCookies() {
+        if (fgBrowser == null) return;
+        try { invoke(fgBrowser, "flushCookies"); } catch (Throwable ignored) {}
+    }
+    private static void hookFgHistory(final Context ctx) {
+        fgCtx = ctx.getApplicationContext();
+        try {
+            Class<?> urlL = Class.forName(
+                    "com.cefrium.CefriumBrowser$OnUrlChangedListener");
+            Object proxy = Proxy.newProxyInstance(urlL.getClassLoader(),
+                    new Class<?>[]{urlL}, new InvocationHandler() {
+                        public Object invoke(Object p, Method m, Object[] a) {
+                            if ("onUrlChanged".equals(m.getName()) && a != null
+                                    && a.length > 0 && a[0] != null) {
+                                String u = String.valueOf(a[0]);
+                                if (u.startsWith("http")) {
+                                    lastUrl = u;
+                                    recordHistory(ctx, u, lastTitle);
+                                }
+                            }
+                            return null;
+                        }
+                    });
+            invoke(fgBrowser, "setOnUrlChangedListener", new Class<?>[]{urlL}, proxy);
+            Class<?> titleL = Class.forName(
+                    "com.cefrium.CefriumBrowser$OnTitleChangedListener");
+            Object tproxy = Proxy.newProxyInstance(titleL.getClassLoader(),
+                    new Class<?>[]{titleL}, new InvocationHandler() {
+                        public Object invoke(Object p, Method m, Object[] a) {
+                            if ("onTitleChanged".equals(m.getName()) && a != null
+                                    && a.length > 0 && a[0] != null) {
+                                lastTitle = String.valueOf(a[0]);
+                                if (lastUrl.startsWith("http"))
+                                    recordHistory(ctx, lastUrl, lastTitle);
+                            }
+                            return null;
+                        }
+                    });
+            invoke(fgBrowser, "setOnTitleChangedListener", new Class<?>[]{titleL}, tproxy);
+        } catch (Throwable ignored) {}
+    }
+    /** 历史记录：最近 100 条，url\ttitle 每行一条，新的在前，同 url 去重。 */
+    public static synchronized void recordHistory(Context ctx, String url, String title) {
+        if (ctx == null || url == null || !url.startsWith("http")) return;
+        try {
+            java.util.List<String> lines = historyLines(ctx);
+            String t = title == null ? "" : title.replace('\t', ' ').replace('\n', ' ');
+            java.util.Iterator<String> it = lines.iterator();
+            while (it.hasNext()) {
+                String[] parts = it.next().split("\t", 2);
+                if (parts[0].equals(url)) {
+                    if (t.isEmpty() && parts.length > 1) t = parts[1];
+                    it.remove();
+                }
+            }
+            lines.add(0, url + "\t" + t);
+            while (lines.size() > 100) lines.remove(lines.size() - 1);
+            StringBuilder sb = new StringBuilder();
+            for (String l : lines) sb.append(l).append('\n');
+            prefs(ctx).edit().putString("history", sb.toString()).apply();
+        } catch (Throwable ignored) {}
+    }
+    public static java.util.List<String> historyLines(Context ctx) {
+        java.util.List<String> out = new java.util.ArrayList<String>();
+        String raw = prefs(ctx).getString("history", "");
+        if (raw != null) for (String l : raw.split("\n"))
+            if (!l.trim().isEmpty()) out.add(l);
+        return out;
+    }
+    public static void fgClearHistory(Context ctx) {
+        prefs(ctx).edit().remove("history").apply();
+    }
+
+    public static void fgLoad(String url) {
+        if (fgBrowser == null || url == null) return;
+        String target = url.trim();
+        if (target.isEmpty()) return;
+        if (!target.contains("://")) target = "https://" + target;
+        try {
+            invoke(fgBrowser, "loadUrl", new Class<?>[]{String.class}, target);
+            lastUrl = target;
+            if (fgCtx != null) recordHistory(fgCtx, target, "");
+        } catch (Throwable ignored) {}
+    }
+
+    /** 嗅探媒体下载：走 Cefrium startDownload，handler 决定保存路径。 */
+    public static void fgStartDownload(String url) {
+        if (fgBrowser == null || url == null || url.isEmpty()) return;
+        try { invoke(fgBrowser, "startDownload", new Class<?>[]{String.class}, url); }
+        catch (Throwable ignored) {}
+    }
+    private static void hookFgDownload(final Context ctx) {
+        try {
+            Class<?> hCls = Class.forName(
+                    "com.cefrium.CefriumBrowser$CefriumDownloadHandler");
+            Object proxy = Proxy.newProxyInstance(hCls.getClassLoader(),
+                    new Class<?>[]{hCls}, new InvocationHandler() {
+                        public Object invoke(Object px, Method m, Object[] a) {
+                            try {
+                                if ("onBeforeDownload".equals(m.getName())
+                                        && a != null && a.length >= 2) {
+                                    String name = String.valueOf(
+                                            a[0].getClass().getMethod("getSuggestedName")
+                                                    .invoke(a[0]));
+                                    if (name == null || name.isEmpty()
+                                            || "null".equals(name)) {
+                                        name = "download-" + System.currentTimeMillis();
+                                    }
+                                    name = name.replaceAll("[^A-Za-z0-9._\\-\\u4e00-\\u9fa5]", "_");
+                                    File dir = new File(ctx.getExternalFilesDir(null),
+                                            "Downloads");
+                                    dir.mkdirs();
+                                    File out = new File(dir, name);
+                                    if (out.exists()) {
+                                        int dot = name.lastIndexOf('.');
+                                        String base = dot > 0 ? name.substring(0, dot) : name;
+                                        String ext = dot > 0 ? name.substring(dot) : "";
+                                        out = new File(dir, base + "-"
+                                                + System.currentTimeMillis() + ext);
+                                    }
+                                    a[1].getClass().getMethod("allow", String.class)
+                                            .invoke(a[1], out.getAbsolutePath());
+                                } else if ("onDownloadUpdated".equals(m.getName())
+                                        && a != null && a.length >= 1) {
+                                    boolean done = Boolean.TRUE.equals(
+                                            a[0].getClass().getMethod("isComplete")
+                                                    .invoke(a[0]));
+                                    if (done) {
+                                        final String path = String.valueOf(
+                                                a[0].getClass().getMethod("getFullPath")
+                                                        .invoke(a[0]));
+                                        MAIN.post(new Runnable() { public void run() {
+                                            Toast.makeText(ctx.getApplicationContext(),
+                                                    "下载完成：" + new File(path).getName(),
+                                                    Toast.LENGTH_LONG).show();
+                                        }});
+                                    }
+                                }
+                            } catch (Throwable ignored) {}
+                            return null;
+                        }
+                    });
+            invoke(fgBrowser, "setDownloadHandler", new Class<?>[]{hCls}, proxy);
+        } catch (Throwable ignored) {}
+    }
+    /** holder 高度变化（全屏/留空切换）后通知 Surface 按新尺寸重绘，避免拉伸。 */
+    public static void fgInvalidate() { fgCall("invalidate"); }
+    public static void fgBack() { fgCall("goBack"); }
+    public static void fgForward() { fgCall("goForward"); }
+    public static void fgReload() { fgCall("reload"); }
+    public static void fgSetVisible(boolean v) {
+        if (fgBrowser == null) return;
+        try { invoke(fgBrowser, "setPageVisible", new Class<?>[]{boolean.class}, v); }
+        catch (Throwable ignored) {}
+        // 回到前台解除静音；退到后台静音防打扰
+        try { invoke(fgBrowser, "setAudioMuted", new Class<?>[]{boolean.class}, !v); }
+        catch (Throwable ignored) {}
+    }
+    public static int fgProgress() {
+        if (fgBrowser == null) return 0;
+        try {
+            Object p = invoke(fgBrowser, "getProgress");
+            return p instanceof Number ? ((Number) p).intValue() : 0;
+        } catch (Throwable t) { return 0; }
+    }
+    private static void fgCall(String name) {
+        if (fgBrowser == null) return;
+        try { invoke(fgBrowser, name); } catch (Throwable ignored) {}
     }
 
     // -------------------------------------------------------------- 内部
@@ -385,7 +937,13 @@ public final class Engine {
         return v;
     }
 
-    /** captureBitmap(BitmapCallback) -> PNG base64（宽>720 等比缩小）。 */
+    /** captureBitmap(BitmapCallback) -> PNG base64（宽>540 等比缩小）。
+     *  离屏 captureBitmap 靠下一帧 onPaint 兑现（Cefrium 实现：存
+     *  mPendingCapture + invalidate）。页面不可见/静止时没帧就永远
+     *  不回调；等待期小米还会冻结渲染子进程（真机 cgroup.freeze=1
+     *  实测）。所以：设可见、等待期每 700ms invalidate+JS rAF 唤醒帧
+     *  并保持活动；仍无帧则 CDP Page.captureScreenshot 兜底强制抓
+     *  合成器画面。结果限大小防 Binder TransactionTooLarge 被吞。 */
     private static String capturePngBase64(long timeoutMs) throws Exception {
         final CountDownLatch latch = new CountDownLatch(1);
         final AtomicReference<Bitmap> ref = new AtomicReference<Bitmap>();
@@ -405,6 +963,9 @@ public final class Engine {
         runOnMain(new Runnable() {
             @Override public void run() {
                 try {
+                    try { invoke(browser, "setPageVisible",
+                            new Class<?>[]{boolean.class}, true); }
+                    catch (Throwable ignored) {}
                     invoke(browser, "captureBitmap", new Class<?>[]{cbCls}, fCb);
                 } catch (Throwable t) {
                     latch.countDown();
@@ -412,15 +973,98 @@ public final class Engine {
                 }
             }
         }, 10000);
-        if (!latch.await(timeoutMs, TimeUnit.MILLISECONDS)) return null;
+        // 已有新鲜帧直接用（RenderHandler 缓存）
+        if (lastFrame != null
+                && System.currentTimeMillis() - lastFrameAt < 5000) {
+            return encodeBitmapCapped(lastFrame);
+        }
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            if (latch.await(700, TimeUnit.MILLISECONDS)) break;
+            if (lastFrame != null
+                    && System.currentTimeMillis() - lastFrameAt < 5000) {
+                return encodeBitmapCapped(lastFrame);
+            }
+            // 唤醒帧 + 保持活动防冻结
+            try { runOnMain(new Runnable() {
+                @Override public void run() {
+                    try { invoke(browser, "invalidate"); }
+                    catch (Throwable ignored) {}
+                }
+            }, 2000); } catch (Throwable ignored) {}
+            try { evalJs("(function(){requestAnimationFrame(function(){});"
+                    + "return document.visibilityState;})()", 2000); }
+            catch (Throwable ignored) {}
+        }
         Bitmap bmp = ref.get();
+        if (bmp == null) bmp = captureViaDevTools(6000);
         if (bmp == null) return null;
-        if (bmp.getWidth() > 720) {
-            int h = Math.max(1, bmp.getHeight() * 720 / bmp.getWidth());
-            bmp = Bitmap.createScaledBitmap(bmp, 720, h, true);
+        return encodeBitmapCapped(bmp);
+    }
+
+    /** CDP Page.captureScreenshot 兜底：不依赖 onPaint 新帧。 */
+    private static Bitmap captureViaDevTools(long timeoutMs) {
+        try {
+            final CountDownLatch latch = new CountDownLatch(1);
+            final AtomicReference<String> ref = new AtomicReference<String>();
+            final Class<?> cbCls = Class.forName(
+                    "com.cefrium.CefriumBrowser$DevToolsCallback");
+            Object cb = Proxy.newProxyInstance(cbCls.getClassLoader(),
+                    new Class<?>[]{cbCls}, new InvocationHandler() {
+                        @Override public Object invoke(Object proxy, Method m, Object[] a) {
+                            if ("onDevToolsResult".equals(m.getName())
+                                    && a != null && a.length == 2) {
+                                if (Boolean.TRUE.equals(a[0]) && a[1] != null)
+                                    ref.set(String.valueOf(a[1]));
+                                latch.countDown();
+                            }
+                            return null;
+                        }
+                    });
+            final Object fCb = cb;
+            runOnMain(new Runnable() {
+                @Override public void run() {
+                    try {
+                        invoke(browser, "executeDevToolsMethod",
+                                new Class<?>[]{String.class, String.class, cbCls},
+                                "Page.captureScreenshot",
+                                "{\"format\":\"png\",\"fromSurface\":true}", fCb);
+                    } catch (Throwable t) {
+                        latch.countDown();
+                        throw new RuntimeException(unwrap(t));
+                    }
+                }
+            }, 10000);
+            if (!latch.await(timeoutMs, TimeUnit.MILLISECONDS)) return null;
+            String raw = ref.get();
+            if (raw == null || raw.isEmpty()) return null;
+            String data = new JSONObject(raw).optString("data", "");
+            if (data.isEmpty()) return null;
+            byte[] png = Base64.decode(data, Base64.DEFAULT);
+            return android.graphics.BitmapFactory.decodeByteArray(png, 0, png.length);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 缩到宽<=540，PNG 过大改 JPEG，保证 base64 < 约 700KB（Binder 上限）。 */
+    private static String encodeBitmapCapped(Bitmap bmp) {
+        if (bmp.getWidth() > 540) {
+            int h = Math.max(1, bmp.getHeight() * 540 / bmp.getWidth());
+            bmp = Bitmap.createScaledBitmap(bmp, 540, h, true);
         }
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         bmp.compress(Bitmap.CompressFormat.PNG, 90, bos);
+        if (bos.size() > 520000) {
+            bos.reset();
+            bmp.compress(Bitmap.CompressFormat.JPEG, 78, bos);
+        }
+        if (bos.size() > 520000 && bmp.getWidth() > 360) {
+            int h = Math.max(1, bmp.getHeight() * 360 / bmp.getWidth());
+            Bitmap small = Bitmap.createScaledBitmap(bmp, 360, h, true);
+            bos.reset();
+            small.compress(Bitmap.CompressFormat.JPEG, 72, bos);
+        }
         return Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
     }
 

@@ -109,8 +109,16 @@ public final class BrowserModule {
         }
     }
 
+    /** UI 渲染前必须先 init，否则 appCtx 为空会误报未安装（2027-01-01 真机）。 */
+    public static void init(Context ctx) {
+        if (ctx != null) appCtx = ctx.getApplicationContext();
+    }
+
+    public static String statusLine(Context ctx) { init(ctx); return statusLine(); }
+    public static String buttonLabel(Context ctx) { init(ctx); return buttonLabel(); }
+
     public static String statusLine() {
-        if (enginePresent()) return "已安装（完整 Chromium 内核）";
+        if (enginePresent()) return "已安装（完整 Chromium 内核，点下面打开前台浏览器）";
         if (downloading) {
             return progressPct >= 0
                     ? "下载中 " + progressPct + "%（断线自动续传重试）"
@@ -123,7 +131,7 @@ public final class BrowserModule {
     }
 
     public static String buttonLabel() {
-        if (enginePresent()) return "浏览器模块已安装";
+        if (enginePresent()) return "打开浏览器（前台）";
         if (downloading) return "浏览器模块下载中…";
         return "下载安装浏览器模块";
     }
@@ -132,8 +140,15 @@ public final class BrowserModule {
     public static void onButtonClick(final Activity act, final Runnable refresh) {
         appCtx = act.getApplicationContext();
         if (enginePresent()) {
-            Toast.makeText(act, "浏览器模块已安装，首次用浏览器时自动拉起",
-                    Toast.LENGTH_SHORT).show();
+            // 已安装：打开模块前台浏览器界面（JJ 2027-01-01 要能看）
+            try {
+                Intent i = new Intent();
+                i.setClassName("com.jj.musebrowser", "com.jj.musebrowser.MainActivity");
+                act.startActivity(i);
+            } catch (Throwable e) {
+                Toast.makeText(act, "打开浏览器失败：" + e.getMessage(),
+                        Toast.LENGTH_LONG).show();
+            }
             return;
         }
         if (downloading) {
@@ -553,7 +568,13 @@ public final class BrowserModule {
             job.put("action", "shell");
             job.put("cmd", "cp '" + path + "' /data/local/tmp/muse-browser.apk"
                     + " && pm install -r -i com.android.shell"
-                    + " /data/local/tmp/muse-browser.apk; echo EXIT:$?");
+                    + " /data/local/tmp/muse-browser.apk"
+                    // 小米自启/后台拉起放行，否则助手 bind 拉不起模块进程
+                    + "; cmd appops set com.jj.musebrowser 10008 allow"
+                    + "; cmd appops set com.jj.musebrowser 10022 allow"
+                    + "; cmd appops set com.jj.musebrowser 10053 allow"
+                    + "; dumpsys deviceidle whitelist +com.jj.musebrowser"
+                    + "; echo EXIT:$?");
             Object out = com.jj.museagent.TaskExecutor.execute(
                     app, "browser-auto-install-" + System.currentTimeMillis(),
                     job.toString());

@@ -416,9 +416,9 @@ public class NextHomeActivity extends Activity {
 
     // 设置页：浏览器模块（原首页移入）
     private void fillBrowser(LinearLayout body) {
-        browserStatus = text(BrowserModule.statusLine(), 14, MUTED, false);
+        browserStatus = text(BrowserModule.statusLine(this), 14, MUTED, false);
         body.addView(browserStatus);
-        browserBtn = plainButton(BrowserModule.buttonLabel(),
+        browserBtn = plainButton(BrowserModule.buttonLabel(this),
                 new View.OnClickListener() {
                     public void onClick(View v) {
                         BrowserModule.onButtonClick(NextHomeActivity.this,
@@ -580,8 +580,8 @@ public class NextHomeActivity extends Activity {
                 + BrowserModule.channelLabel(this) + "（更新与浏览器核心下载共用）");
         if (channelBtn != null) channelBtn.setText("通道："
                 + BrowserModule.channelLabel(this) + "（点切换）");
-        if (browserStatus != null) browserStatus.setText(BrowserModule.statusLine());
-        if (browserBtn != null) browserBtn.setText(BrowserModule.buttonLabel());
+        if (browserStatus != null) browserStatus.setText(BrowserModule.statusLine(this));
+        if (browserBtn != null) browserBtn.setText(BrowserModule.buttonLabel(this));
         String pol = getScriptPolicy();
         String[] vals = {POLICY_ASK, POLICY_AUTO, POLICY_DENY};
         if (policyBtns != null) for (int i = 0; i < 3; i++) {
