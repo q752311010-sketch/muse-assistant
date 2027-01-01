@@ -878,7 +878,14 @@ public final class NextMcp {
             // 新工具：NextFeatures.call 返回结果文本；抛异常视为执行失败。
             // 若返回 JSON 且含 ok=false，按失败处理（structuredContent 仍透传）。
             try {
-                String r = NextFeatures.call(context, name, copyArgs(arguments));
+                // 操控动态标记：只读工具不显示（ControlMarker 内部判定）
+                ControlMarker.begin(context, "{\"action\":\"" + name + "\"}");
+                String r;
+                try {
+                    r = NextFeatures.call(context, name, copyArgs(arguments));
+                } finally {
+                    ControlMarker.end();
+                }
                 if (r == null) {
                     ok = false;
                     text = "工具 " + name + " 无返回结果";
