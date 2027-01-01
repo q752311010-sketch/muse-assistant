@@ -108,3 +108,22 @@ gradlePluginPortal()/maven.cefrium.com 并去掉上面 4–7 的绕法。
   不要走沙盒慢传。车机 API28 能装但无浏览器，或继续装普通版。
 - LGPL-3.0：libcef.so 独立文件、类名未混淆；正式分发需附
   THIRD_PARTY_NOTICES（本次未附）。
+
+## 浏览器核心上游直链（不用我们转存）
+
+浏览器核心是 Cefrium 0.23.0（Chromium 158.0.8127.18，LGPL-3.0），
+上游官网 https://cefrium.com/ ，源码 https://codeberg.org/cefrium/cef-android 。
+核心 AAR 可从上游 Maven 直接下载（2027-01-01 实测 200）：
+
+- 引擎 Java/资源/assets（42,915,662 B，sha256 c2fd43693e91f18c6a58acfffb78c76c3e14ce0ba6aac86f5fe849bbad7cac7d）：
+  https://maven.cefrium.com/com/cefrium/cefrium-sdk-core/0.23.0/cefrium-sdk-core-0.23.0.aar
+- arm64 原生核心 libcef（91,146,588 B，sha256 2fc2e3315bd2cd5b8c939c85e06af466b7e52ae8094b5023af83203ada35c01f）：
+  https://maven.cefrium.com/com/cefrium/cefrium-native-codecs-arm64-v8a/0.23.0/cefrium-native-codecs-arm64-v8a-0.23.0.aar
+
+注意：AAR 是构建期引用，不能直接安装到手机当浏览器模块用。
+Cefrium 需要 Manifest 合并 45 个子进程 service、appComponentFactory、
+zygotePreload 和 R 类生成，dex+so+资源最终必须合并进助手 APK
+同签名覆盖安装，所以助手浏览器完整包仍需单独分发；
+上游直链的用途是构建时引用核心，不再由我们转存核心本体。
+GitHub 上同类可嵌入 Chromium 项目 ridi/chromium-aw 已归档、
+停在 Chromium 93，太旧不采用。

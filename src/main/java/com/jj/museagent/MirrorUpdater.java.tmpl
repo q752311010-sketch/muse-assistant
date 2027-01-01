@@ -163,7 +163,9 @@ public class MirrorUpdater extends Application {
             int cur = currentVersionCode();
             Log.i(TAG, "cur=" + cur + " remote=" + vc + " " + vn);
             if (vc <= cur || url.length() == 0) {
-                if (manual) toastMain("已是最新版本 " + vn + "（当前 versionCode " + cur + "）");
+                // 显示当前版本，不拿更新源的旧版本号冒充最新（JJ 2027-01-01 纠正）
+                if (manual) toastMain("当前 " + currentVersionName() + " 已是最新（versionCode "
+                        + cur + "，更新源暂无新版）");
                 return;
             }
             main.post(new Runnable() { public void run() {
@@ -208,6 +210,13 @@ public class MirrorUpdater extends Application {
         }
         if (root.has("versionCode") && root.has("url")) return root;
         return null;
+    }
+
+    String currentVersionName() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return pi.versionName == null ? "" : pi.versionName;
+        } catch (Exception e) { return ""; }
     }
 
     int currentVersionCode() {

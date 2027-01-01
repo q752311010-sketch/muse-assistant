@@ -1441,7 +1441,7 @@ public class NextHomeActivity extends Activity {
         } else {
             // 一行一个插件（JJ 2027-01-01）：状态圆点+明显开关+一个图标按钮，
             // 运行/修改/卸载收进图标菜单，不再四个按钮挤一行
-            body.addView(text("共 " + manifests.length() + " 个插件 · ⏻ 绿=启用 灰=停用", 13, MUTED, false));
+            body.addView(text("共 " + manifests.length() + " 个插件", 13, MUTED, false));
             for (int i = 0; i < manifests.length(); i++) {
                 JSONObject o = manifests.optJSONObject(i);
                 if (o == null) continue;
@@ -1465,26 +1465,43 @@ public class NextHomeActivity extends Activity {
                         enabled ? OK : MUTED, false));
                 r.addView(texts, new LinearLayout.LayoutParams(0,
                         ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                // 开关状态一个电源图标：绿底=已启用，灰底=已停用，点它切换（JJ 2027-01-01）
-                Button power = iconBtn("⏻", enabled ? OK : MUTED,
-                        enabled ? 0xFFE3F4E8 : BTN_BG, new View.OnClickListener() {
-                            public void onClick(View v) {
-                                toast(strOld("PluginManager", "setEnabled",
-                                        new Class<?>[]{Context.class, String.class, boolean.class},
-                                        new Object[]{NextHomeActivity.this, name, !enabled}));
-                                showTab(2);
-                            }
-                        });
-                r.addView(power, iconLp());
+                // 运行：干净三角图标
                 r.addView(iconBtn("▶", ACCENT, ACCENT_SOFT, new View.OnClickListener() {
                     public void onClick(View v) { pluginAction(name, enabled, 0); }
                 }), iconLp());
-                r.addView(iconBtn("✎", INK, BTN_BG, new View.OnClickListener() {
-                    public void onClick(View v) { pluginAction(name, enabled, 2); }
+                // 修改+卸载合并一个 ⋯ 菜单按钮（JJ 2027-01-01）
+                r.addView(iconBtn("⋯", INK, BTN_BG, new View.OnClickListener() {
+                    public void onClick(View v) {
+                        new AlertDialog.Builder(NextHomeActivity.this)
+                                .setTitle(name)
+                                .setItems(new String[]{"修改插件", "卸载插件"},
+                                        new DialogInterface.OnClickListener() {
+                                            public void onClick(DialogInterface d, int w) {
+                                                pluginAction(name, enabled, w == 0 ? 2 : 3);
+                                            }
+                                        })
+                                .setNegativeButton("取消", null).show();
+                    }
                 }), iconLp());
-                r.addView(iconBtn("🗑", BAD, 0xFFFBE7E7, new View.OnClickListener() {
-                    public void onClick(View v) { pluginAction(name, enabled, 3); }
-                }), iconLp());
+                // 开关：一个按钮两种状态，系统蓝色开关样式（JJ 2027-01-01）
+                Switch sw = new Switch(this);
+                styleSwitch(sw);
+                sw.setChecked(enabled);
+                sw.setScaleX(1.15f);
+                sw.setScaleY(1.15f);
+                sw.setOnCheckedChangeListener(new Switch.OnCheckedChangeListener() {
+                    public void onCheckedChanged(android.widget.CompoundButton b, boolean checked) {
+                        toast(strOld("PluginManager", "setEnabled",
+                                new Class<?>[]{Context.class, String.class, boolean.class},
+                                new Object[]{NextHomeActivity.this, name, checked}));
+                        showTab(2);
+                    }
+                });
+                LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                swLp.leftMargin = dp(8);
+                r.addView(sw, swLp);
                 body.addView(r, matchWrap());
                 if (i < manifests.length() - 1) divider(body);
             }
@@ -2762,7 +2779,7 @@ public class NextHomeActivity extends Activity {
         sw.setThumbTintList(new android.content.res.ColorStateList(states,
                 new int[]{Color.WHITE, Color.WHITE}));
         sw.setTrackTintList(new android.content.res.ColorStateList(states,
-                new int[]{ACCENT, 0xFFC9C9D1}));
+                new int[]{0xFF2F7CF6, 0xFFC9C9D1}));
     }
 
     private Button plainButton(String label, View.OnClickListener listener) {
