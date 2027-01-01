@@ -1,0 +1,55 @@
+name: Release v8.2.9
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/release-829.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download signed packages and verify
+        run: |
+          set -euo pipefail
+          mkdir -p dist parts
+          curl -fL --retry 3 -o dist/muse-agent-8.2.9-core.apk "https://muse.ai/files/1516159871570847/1902329777685050/q0i8ph0kbrvalt221dpo8z61/muse-agent-8.2.9-core.apk"
+          curl -fL --retry 3 -o parts/part00 "https://muse.ai/files/1516159871570847/1193659169915473/h8njxt4se6opo76l4j1wmklo/muse-browser-module-1.0.11.apk.part00"
+          curl -fL --retry 3 -o parts/part01 "https://muse.ai/files/1516159871570847/1762026375528819/jvnrxq1vs3la5m4fn9oxm55d/muse-browser-module-1.0.11.apk.part01"
+          curl -fL --retry 3 -o parts/part02 "https://muse.ai/files/1516159871570847/1654089479822757/k07x70c4n2585vu92go6kr8h/muse-browser-module-1.0.11.apk.part02"
+          curl -fL --retry 3 -o parts/part03 "https://muse.ai/files/1516159871570847/1440471827928529/vjwupx59pzqho3179dz0j9ct/muse-browser-module-1.0.11.apk.part03"
+          cat parts/part00 parts/part01 parts/part02 parts/part03 > dist/muse-browser-module-1.0.11.apk
+          echo "c1cfb24d8e457fb9ea2463f2740c8b75  dist/muse-agent-8.2.9-core.apk" | md5sum -c -
+          echo "aa06c3eeb1f4aa0e6f0c8f0383944bb2  dist/muse-browser-module-1.0.11.apk" | md5sum -c -
+          echo "60cf20cfaa66804a95c8102bb710b4be1fb2496d39b8554456001f43aacfb1cc  dist/muse-agent-8.2.9-core.apk" | sha256sum -c -
+          echo "3a5ab9e7ba295b1ade8fe684e7ffd90c8b3fd4c1d22a22dd6e04566a68e99324  dist/muse-browser-module-1.0.11.apk" | sha256sum -c -
+          ls -lh dist
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'EOF'
+          ## Muse 助手 8.2.9 / 浏览器模块 1.0.11
+
+          - 助手操控运行时图标：八卦浑天仪 HTML 动画直接运行，56dp 圆形默认右上可拖动，单击不触发防误触，双击暂停，再点击终止，3 秒不点自动恢复，卡住/掉线冻结变暗。
+          - 浏览器前台界面照 Chrome 布局：深色底栏、右侧菜单、历史/书签/下载/翻译/桌面版、扫码（摄像头/相册）、油猴插件、Cookie 查看复制导入清除（含 HttpOnly）、加密密码存储。
+          - 浏览器底栏可收起为可移动透明小圆点，小圆点模式网页全屏、状态栏透明；展开时网页底部留空不挡内容；网页播放有声音；嗅探音视频/图片下载；文字自由复制。
+          - 助手与浏览器核心分开：`muse-agent-8.2.9-core.apk` 约 9 MB；`muse-browser-module-1.0.11.apk` 约 179 MB，核心构建期直接引用上游 Cefrium 0.23.0（Chromium 158）。助手内点「下载安装浏览器模块」后台下载合并调用；软件内检查更新同时查助手与浏览器模块。
+
+          校验：
+          - muse-agent-8.2.9-core.apk MD5 `c1cfb24d8e457fb9ea2463f2740c8b75` SHA256 `60cf20cfaa66804a95c8102bb710b4be1fb2496d39b8554456001f43aacfb1cc`
+          - muse-browser-module-1.0.11.apk MD5 `aa06c3eeb1f4aa0e6f0c8f0383944bb2` SHA256 `3a5ab9e7ba295b1ade8fe684e7ffd90c8b3fd4c1d22a22dd6e04566a68e99324`
+          EOF
+          if gh release view v8.2.9 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload v8.2.9 --repo "$GITHUB_REPOSITORY" --clobber dist/muse-agent-8.2.9-core.apk dist/muse-browser-module-1.0.11.apk
+            gh release edit v8.2.9 --repo "$GITHUB_REPOSITORY" --title "Muse 助手 8.2.9 / 浏览器模块 1.0.11" --notes-file notes.md --draft=false
+          else
+            gh release create v8.2.9 --repo "$GITHUB_REPOSITORY" --title "Muse 助手 8.2.9 / 浏览器模块 1.0.11" --notes-file notes.md dist/muse-agent-8.2.9-core.apk dist/muse-browser-module-1.0.11.apk
+          fi
+          gh release view v8.2.9 --repo "$GITHUB_REPOSITORY" --json url,isDraft,assets
