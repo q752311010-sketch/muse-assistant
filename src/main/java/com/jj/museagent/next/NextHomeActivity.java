@@ -35,6 +35,7 @@ import android.widget.Toast;
 
 import com.jj.museagent.AgentNotificationListener;
 import com.jj.museagent.AgentService;
+import com.jj.museagent.MirrorUpdater;
 import com.jj.museagent.Prefs;
 import com.jj.museagent.PluginManager;
 import com.jj.museagent.TailnetBridge;
@@ -112,6 +113,8 @@ public class NextHomeActivity extends Activity {
     private Button tierBtn;
     private TextView browserStatus;
     private Button browserBtn;
+    private TextView updateStatus;
+    private Button channelBtn;
     // 各 tab 滚动位置：设置页打开功能分区会重建页面，恢复滚动不跳顶部（0.7.6 修）
     private final int[] tabScrollY = new int[3];
     private Button[] policyBtns;
@@ -384,6 +387,42 @@ public class NextHomeActivity extends Activity {
         ccard.addView(checkupRows);
         col.addView(ccard);
 
+        // 软件更新（软件内直接更新，通道可选镜像/直连，浏览器下载共用）
+        col.addView(sectionTitle("软件更新"));
+        LinearLayout ucard = card();
+        updateStatus = text("当前通道：" + BrowserModule.channelLabel(this)
+                + "（更新与浏览器核心下载共用）", 14, MUTED, false);
+        ucard.addView(updateStatus);
+        LinearLayout urow = new LinearLayout(this);
+        urow.setOrientation(LinearLayout.HORIZONTAL);
+        Button checkBtn = new Button(this);
+        checkBtn.setText("检查更新");
+        checkBtn.setAllCaps(false);
+        checkBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                try {
+                    ((MirrorUpdater) getApplication()).checkNow(NextHomeActivity.this);
+                } catch (Throwable e) { toast("检查更新失败：" + e); }
+            }
+        });
+        channelBtn = new Button(this);
+        channelBtn.setText("通道：" + BrowserModule.channelLabel(this) + "（点切换）");
+        channelBtn.setAllCaps(false);
+        channelBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                boolean mirror = BrowserModule.useMirror(NextHomeActivity.this);
+                BrowserModule.setChannel(NextHomeActivity.this, mirror ? "direct" : "mirror");
+                toast("下载通道已切：" + BrowserModule.channelLabel(NextHomeActivity.this));
+                refreshHome();
+            }
+        });
+        urow.addView(checkBtn, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        urow.addView(channelBtn, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ucard.addView(urow, matchWrap());
+        col.addView(ucard);
+
         // 浏览器模块入口（双包：核心先装，浏览器后下，不藏暗门）
         col.addView(sectionTitle("浏览器模块"));
         LinearLayout bcard = card();
@@ -563,6 +602,10 @@ public class NextHomeActivity extends Activity {
         suppressSwitch = false;
         if (tierBtn != null) tierBtn.setText("公网档位："
                 + ("full".equals(tier) ? "全权" : "只读") + "（点按切换）");
+        if (updateStatus != null) updateStatus.setText("当前通道："
+                + BrowserModule.channelLabel(this) + "（更新与浏览器核心下载共用）");
+        if (channelBtn != null) channelBtn.setText("通道："
+                + BrowserModule.channelLabel(this) + "（点切换）");
         if (browserStatus != null) browserStatus.setText(BrowserModule.statusLine());
         if (browserBtn != null) browserBtn.setText(BrowserModule.buttonLabel());
         String pol = getScriptPolicy();

@@ -59,12 +59,24 @@ public class MirrorUpdater extends Application {
     static final String UPDATES_CDN = "https://cdn.jsdelivr.net/gh/q752311010-sketch/dianyingjuhe@master/public/updates.json";
     static final String MIRRORS_CDN = "https://cdn.jsdelivr.net/gh/q752311010-sketch/dianyingjuhe@master/public/mirrors.json";
     static final String MIRRORS_RAW = "https://raw.githubusercontent.com/q752311010-sketch/dianyingjuhe/master/public/mirrors.json";
+    // 内置镜像池种子（2027-01-01 实测排序，远程 mirrors.json 会刷新补充）
     static final String[] SEED = {
-        "gh-proxy.com","gh-proxy.org","api.gitproxy.dev","gh.ddlc.top","gh.idayer.com",
-        "ghproxy.felicity.land","gh.monlor.com","fastgit.cc","tvv.tw","xsadwsd.kdns.fr",
-        "github.ednovas.xyz","gh.acmsz.top","github.tbap.top","cdn.gh-proxy.com","gh.dpik.top",
-        "gh.chjina.com","ghp.keleyaa.com","gh.catmak.name","github.boki.moe","githubproxy.cc"
+        "github.cnxiaobai.com","edgeone.gh-proxy.org","axisnow.gh-proxy.org","v4.gh-proxy.org",
+        "gh.monlor.com","v6.gh-proxy.org","gh-proxy.com","hk.gh-proxy.org","cdn.gh-proxy.org",
+        "github.boringhex.top","gh.acmsz.top","gh-proxy.org","g.blfrp.cn","gh.sixyin.com",
+        "gh.dpik.top","github.tbap.top","ghproxy.felicity.land","cdn.gh-proxy.com","ghproxy.net"
     };
+    // 下载通道：mirror=镜像加速（默认），direct=GitHub 直连。首页可切换，
+    // 软件更新与浏览器核心下载共用同一设置（SharedPreferences mirror_update/channel）。
+    public static String channel(Context ctx) {
+        return ctx.getSharedPreferences("mirror_update", MODE_PRIVATE)
+                .getString("channel", "mirror");
+    }
+    public static void setChannel(Context ctx, String ch) {
+        ctx.getSharedPreferences("mirror_update", MODE_PRIVATE).edit()
+                .putString("channel", "direct".equals(ch) ? "direct" : "mirror").apply();
+    }
+    public static boolean useMirror(Context ctx) { return !"direct".equals(channel(ctx)); }
     static final long CHECK_INTERVAL = 24L * 3600 * 1000;
 
     final Handler main = new Handler(Looper.getMainLooper());
@@ -112,18 +124,34 @@ public class MirrorUpdater extends Application {
         new Thread(new Runnable() { public void run() { check(act); } }, "mirror-update").start();
     }
 
-    void check(final Activity act) {
+    /** 首页「检查更新」手动入口：不受 24 小时间隔限制。 */
+    public void checkNow(final Activity act) {
+        Toast.makeText(act, useMirror(this) ? "经镜像通道检查更新…" : "经直连通道检查更新…",
+                Toast.LENGTH_SHORT).show();
+        new Thread(new Runnable() { public void run() { check(act, true); } },
+                "mirror-update-manual").start();
+    }
+    void check(final Activity act) { check(act, false); }
+    void check(final Activity act, final boolean manual) {
         try {
-            refreshPool();
-            String body = fetchText(UPDATES_CDN);
-            if (body == null) {
-                for (String m : new ArrayList<String>(pool)) {
-                    body = fetchText("https://" + m + "/" + UPDATES_RAW);
-                    if (body != null) { Log.i(TAG, "updates via mirror " + m); break; }
+            boolean mirror = useMirror(this);
+            if (mirror) refreshPool();
+            String body = null;
+            if (mirror) {
+                body = fetchText(UPDATES_CDN);
+                if (body == null) {
+                    for (String m : new ArrayList<String>(pool)) {
+                        body = fetchText("https://" + m + "/" + UPDATES_RAW);
+                        if (body != null) { Log.i(TAG, "updates via mirror " + m); break; }
+                    }
                 }
             }
             if (body == null) body = fetchText(UPDATES_RAW);
-            if (body == null) { Log.i(TAG, "updates fetch failed all routes"); return; }
+            if (body == null) {
+                Log.i(TAG, "updates fetch failed all routes");
+                if (manual) toastMain("检查更新失败：网络不通，可切换通道再试");
+                return;
+            }
             JSONObject root = new JSONObject(body);
             JSONObject info = pick(root);
             if (info == null) { Log.i(TAG, "no entry for " + getPackageName()); return; }
@@ -134,14 +162,18 @@ public class MirrorUpdater extends Application {
             final String notes = info.optString("notes", info.optString("changelog", ""));
             int cur = currentVersionCode();
             Log.i(TAG, "cur=" + cur + " remote=" + vc + " " + vn);
-            if (vc <= cur || url.length() == 0) return;
+            if (vc <= cur || url.length() == 0) {
+                if (manual) toastMain("已是最新版本 " + vn + "（当前 versionCode " + cur + "）");
+                return;
+            }
             main.post(new Runnable() { public void run() {
                 Activity a = current != null ? current : act;
                 if (a == null || a.isFinishing() || dialogShown) return;
                 dialogShown = true;
                 String msg = "新版本 " + vn + "（versionCode " + vc + "）"
                     + (notes.length() > 0 ? "\n\n" + notes : "")
-                    + "\n\n经 GitHub 镜像池下载，校验后调系统安装器。";
+                    + "\n\n经" + (useMirror(MirrorUpdater.this) ? "镜像" : "直连")
+                    + "通道下载，校验后调系统安装器。";
                 new AlertDialog.Builder(a)
                     .setTitle("发现更新")
                     .setMessage(msg)
@@ -154,6 +186,11 @@ public class MirrorUpdater extends Application {
         } catch (Exception e) { Log.i(TAG, "check err " + e); }
     }
 
+    void toastMain(final String msg) {
+        main.post(new Runnable() { public void run() {
+            Toast.makeText(MirrorUpdater.this, msg, Toast.LENGTH_LONG).show();
+        }});
+    }
     JSONObject pick(JSONObject root) {
         String pkg = getPackageName();
         String[] keys = pkg.contains("museagen")
@@ -247,16 +284,17 @@ public class MirrorUpdater extends Application {
     void download(final Activity act, final String url, final String sha, final String vn) {
         final ProgressDialog pd = new ProgressDialog(act);
         pd.setTitle("下载更新 " + vn);
-        pd.setMessage("经镜像池下载中…");
+        pd.setMessage(useMirror(this) ? "经镜像通道下载中…" : "经直连通道下载中…");
         pd.setCancelable(false);
         pd.show();
         new Thread(new Runnable() { public void run() {
             File out = new File(getExternalFilesDir(null), "update-" + vn + ".apk");
             List<String> routes = new ArrayList<String>();
-            if (url.contains("github.com") || url.contains("githubusercontent.com")) {
+            if (useMirror(MirrorUpdater.this) && (url.contains("github.com")
+                    || url.contains("githubusercontent.com"))) {
                 for (String m : new ArrayList<String>(pool)) routes.add("https://" + m + "/" + url);
             }
-            routes.add(url);
+            routes.add(url); // 直连兜底（直连通道时只有这一条）
             String err = null;
             for (String r : routes) {
                 try {

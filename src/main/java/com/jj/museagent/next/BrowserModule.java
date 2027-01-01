@@ -31,6 +31,7 @@ import android.os.Looper;
 import android.provider.Settings;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -42,6 +43,8 @@ import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 public final class BrowserModule {
@@ -51,9 +54,35 @@ public final class BrowserModule {
     static final String FALLBACK_URL = "__MODULE_URL__";
     static final String FALLBACK_MD5 = "__MODULE_MD5__";
     static final long FALLBACK_SIZE = __MODULE_SIZE__L;
-    private static final String MANIFEST_URL =
+    private static final String MANIFEST_CDN =
             "https://cdn.jsdelivr.net/gh/q752311010-sketch/dianyingjuhe@master/public/updates.json";
+    private static final String MANIFEST_RAW =
+            "https://raw.githubusercontent.com/q752311010-sketch/dianyingjuhe/master/public/updates.json";
+    private static final String MIRRORS_CDN =
+            "https://cdn.jsdelivr.net/gh/q752311010-sketch/dianyingjuhe@master/public/mirrors.json";
+    // 内置镜像池种子（与 MirrorUpdater 一致，远程 mirrors.json 刷新补充）
+    private static final String[] MIRROR_SEED = {
+        "github.cnxiaobai.com","edgeone.gh-proxy.org","axisnow.gh-proxy.org","v4.gh-proxy.org",
+        "gh.monlor.com","v6.gh-proxy.org","gh-proxy.com","hk.gh-proxy.org","cdn.gh-proxy.org",
+        "github.boringhex.top","gh.acmsz.top","gh-proxy.org","g.blfrp.cn","gh.sixyin.com",
+        "gh.dpik.top","github.tbap.top","ghproxy.felicity.land","cdn.gh-proxy.com","ghproxy.net"
+    };
     private static final int MAX_RETRY = 5;
+    private static volatile Context appCtx;
+    private static volatile List<String> mirrorPool;
+
+    /** 下载通道与软件更新共用：mirror 镜像加速 / direct 直连。 */
+    public static boolean useMirror(Context ctx) {
+        return !"direct".equals(ctx.getSharedPreferences("mirror_update",
+                Context.MODE_PRIVATE).getString("channel", "mirror"));
+    }
+    public static void setChannel(Context ctx, String ch) {
+        ctx.getSharedPreferences("mirror_update", Context.MODE_PRIVATE).edit()
+                .putString("channel", "direct".equals(ch) ? "direct" : "mirror").apply();
+    }
+    public static String channelLabel(Context ctx) {
+        return useMirror(ctx) ? "镜像加速" : "GitHub 直连";
+    }
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     static volatile boolean downloading = false;
@@ -79,7 +108,8 @@ public final class BrowserModule {
         }
         if (stateText.length() > 0) return stateText;
         long mb = FALLBACK_SIZE > 0 ? FALLBACK_SIZE / 1024 / 1024 : 181;
-        return "未安装（约 " + mb + "M，点下面下载，或复制链接外部下载后导入）";
+        return "未安装（约 " + mb + "M，分片经" + (appCtx != null && !useMirror(appCtx)
+                        ? "直连" : "镜像") + "通道下载，或复制链接外部下载后导入）";
     }
 
     public static String buttonLabel() {
@@ -90,6 +120,7 @@ public final class BrowserModule {
 
     /** 首页按钮点按：已安装不动作；下载中不重复；否则确认后下载。 */
     public static void onButtonClick(final Activity act, final Runnable refresh) {
+        appCtx = act.getApplicationContext();
         if (enginePresent()) {
             Toast.makeText(act, "浏览器模块已安装，首次用浏览器时自动拉起",
                     Toast.LENGTH_SHORT).show();
@@ -115,6 +146,7 @@ public final class BrowserModule {
 
     /** 复制下载直链到剪贴板，粘贴到外部下载器下载。updates.json 优先。 */
     public static void copyDownloadLink(final Activity act) {
+        appCtx = act.getApplicationContext();
         new Thread(new Runnable() {
             public void run() {
                 String[] info = resolveInfo();
@@ -298,7 +330,9 @@ public final class BrowserModule {
     }
 
     private static JSONObject fetchManifest() throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(MANIFEST_URL).openConnection();
+        String manifestUrl = (appCtx != null && !useMirror(appCtx))
+                ? MANIFEST_RAW : MANIFEST_CDN;
+        HttpURLConnection c = (HttpURLConnection) new URL(manifestUrl).openConnection();
         c.setConnectTimeout(10000);
         c.setReadTimeout(10000);
         c.setRequestProperty("User-Agent", "Mozilla/5.0");
@@ -311,6 +345,50 @@ public final class BrowserModule {
         c.disconnect();
         JSONObject root = new JSONObject(sb.toString());
         return root.optJSONObject("muse-agent-browser");
+    }
+
+    /** 镜像池：种子 + 远程 mirrors.json 补充（只取前 8 个试，失败换下一个）。 */
+    private static List<String> mirrors() {
+        List<String> pool = mirrorPool;
+        if (pool != null) return pool;
+        pool = new ArrayList<String>();
+        for (String m : MIRROR_SEED) pool.add(m);
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL(MIRRORS_CDN).openConnection();
+            c.setConnectTimeout(8000); c.setReadTimeout(8000);
+            c.setRequestProperty("User-Agent", "Mozilla/5.0");
+            BufferedReader br = new BufferedReader(
+                    new InputStreamReader(c.getInputStream(), "UTF-8"));
+            StringBuilder sb = new StringBuilder(); String line;
+            while ((line = br.readLine()) != null) sb.append(line);
+            br.close(); c.disconnect();
+            JSONArray arr = new JSONObject(sb.toString()).optJSONArray("mirrors");
+            if (arr != null && arr.length() > 0) {
+                List<String> remote = new ArrayList<String>();
+                for (int i = 0; i < arr.length(); i++) {
+                    String m = arr.optString(i, "");
+                    if (m.contains(".")) remote.add(m);
+                }
+                if (!remote.isEmpty()) pool = remote;
+            }
+        } catch (Throwable ignored) {}
+        mirrorPool = pool;
+        return pool;
+    }
+
+    /** 单片候选路线：镜像通道=镜像逐个+直连兜底；直连通道=只有直连。 */
+    private static List<String> routesFor(String url) {
+        List<String> routes = new ArrayList<String>();
+        boolean mirror = appCtx == null || useMirror(appCtx);
+        if (mirror && (url.contains("github.com")
+                || url.contains("githubusercontent.com"))) {
+            List<String> pool = mirrors();
+            for (int i = 0; i < Math.min(8, pool.size()); i++) {
+                routes.add("https://" + pool.get(i) + "/" + url);
+            }
+        }
+        routes.add(url);
+        return routes;
     }
 
     /**
@@ -329,19 +407,21 @@ public final class BrowserModule {
         for (int i = 0; i < parts.length; i++) {
             File pf = new File(dir, "part-" + i + ".bin");
             Exception last = null;
-            for (int attempt = 0; attempt <= MAX_RETRY; attempt++) {
+            List<String> routes = routesFor(parts[i].trim());
+            int maxAttempt = Math.max(MAX_RETRY, routes.size() + 1);
+            for (int attempt = 0; attempt <= maxAttempt; attempt++) {
                 try {
-                    downloadPart(parts[i].trim(), pf, partDone, i, refresh);
+                    downloadPart(routes.get(attempt % routes.size()), pf, partDone, i, refresh);
                     last = null;
                     break;
                 } catch (Exception e) {
                     last = e;
                     partDone[i] = pf.isFile() ? pf.length() : 0;
-                    if (attempt < MAX_RETRY) {
-                        stateText = "下载中断，自动重试 " + (attempt + 1)
-                                + "/" + MAX_RETRY + "…";
+                    if (attempt < maxAttempt) {
+                        stateText = "下载中断，换通道重试 " + (attempt + 1)
+                                + "/" + maxAttempt + "…";
                         postRefresh(refresh);
-                        Thread.sleep(Math.min(30000, 2000L << attempt));
+                        Thread.sleep(1000);
                     }
                 }
             }
