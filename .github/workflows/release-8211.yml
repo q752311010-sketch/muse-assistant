@@ -1,0 +1,51 @@
+name: Release v8.2.11
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/release-8211.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download signed packages and verify
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          curl -fL --retry 3 -o dist/muse-agent-8.2.11-core.apk "https://muse.ai/files/1516159871570847/1711379176704589/m1b0p503y9nnl6scfzj3ogtd/muse-agent-8.2.11-core.apk"
+          curl -fL --retry 3 -o dist/muse-browser-module-1.0.11.apk "https://github.com/q752311010-sketch/muse-assistant/releases/download/v8.2.9/muse-browser-module-1.0.11.apk"
+          echo "363a476ad1a653fe983126da6b93a1dd  dist/muse-agent-8.2.11-core.apk" | md5sum -c -
+          echo "aa06c3eeb1f4aa0e6f0c8f0383944bb2  dist/muse-browser-module-1.0.11.apk" | md5sum -c -
+          echo "71775635fa581af39b6f31360a012bbecc61c994292a3618706c3e22e43045aa  dist/muse-agent-8.2.11-core.apk" | sha256sum -c -
+          echo "3a5ab9e7ba295b1ade8fe684e7ffd90c8b3fd4c1d22a22dd6e04566a68e99324  dist/muse-browser-module-1.0.11.apk" | sha256sum -c -
+          ls -lh dist
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'EOF'
+          ## Muse 助手 8.2.11 / 浏览器模块 1.0.11
+
+          - 插件修改页左下角新增「卸载」，卸载后删除整个插件。
+          - 操控图标手势改顺：运行中双击真暂停（后续操控动作等待不执行），暂停中单击恢复，暂停中长按终止任务（震动+显示已终止）；运行中单击/长按不触发防误触，拖动跟手、松手贴边，默认右上状态栏下。图标仍为八卦浑天仪 HTML 动画直接运行。
+          - 浏览器模块仍为 1.0.11：照 Chrome 布局、底栏小圆点全屏、状态栏透明、嗅探音视频/图片下载、文字自由复制、Cookie 自由复制调用、油猴插件、扫码、加密密码存储。
+          - 助手与浏览器核心分开：`muse-agent-8.2.11-core.apk` 约 9 MB；`muse-browser-module-1.0.11.apk` 约 179 MB。软件内检查更新同时查助手与浏览器模块。
+
+          校验：
+          - muse-agent-8.2.11-core.apk MD5 `363a476ad1a653fe983126da6b93a1dd` SHA256 `71775635fa581af39b6f31360a012bbecc61c994292a3618706c3e22e43045aa`
+          - muse-browser-module-1.0.11.apk MD5 `aa06c3eeb1f4aa0e6f0c8f0383944bb2` SHA256 `3a5ab9e7ba295b1ade8fe684e7ffd90c8b3fd4c1d22a22dd6e04566a68e99324`
+          EOF
+          if gh release view v8.2.11 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload v8.2.11 --repo "$GITHUB_REPOSITORY" --clobber dist/muse-agent-8.2.11-core.apk dist/muse-browser-module-1.0.11.apk
+            gh release edit v8.2.11 --repo "$GITHUB_REPOSITORY" --title "Muse 助手 8.2.11 / 浏览器模块 1.0.11" --notes-file notes.md --draft=false
+          else
+            gh release create v8.2.11 --repo "$GITHUB_REPOSITORY" --title "Muse 助手 8.2.11 / 浏览器模块 1.0.11" --notes-file notes.md dist/muse-agent-8.2.11-core.apk dist/muse-browser-module-1.0.11.apk
+          fi
+          gh release view v8.2.11 --repo "$GITHUB_REPOSITORY" --json url,isDraft,assets
