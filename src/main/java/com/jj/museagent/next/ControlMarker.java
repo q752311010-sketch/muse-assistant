@@ -16,6 +16,7 @@ import android.util.Log;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.HapticFeedbackConstants;
 import android.view.WindowManager;
 import android.widget.Toast;
 
@@ -26,9 +27,11 @@ import com.jj.museagent.VirtualDisplayManager;
  * 操控动态标记（JJ 2027-01-01）：直接使用 JJ 提供的
  * assets/control-marker.html（八卦浑天仪动态图标，原文件不转格式）
  * 在悬浮窗 WebView 中运行。
- * - 默认右上、状态栏下，可任意拖动；单击不触发防误触；
- * - 双击出现“暂停”并冻结动画，再点击终止（拦截 60 秒、打断线程、
- *   释放虚拟屏）；3 秒不点自动恢复动画；
+ * - 默认右上、状态栏下，拖动跟手、松手贴边；单击不触发防误触；
+ * - 运行中双击真暂停（后续操控动作在 begin 闸门等待，不执行），
+ *   单击/长按不触发；动画同步停/转，不自动恢复；
+ * - 暂停中单击恢复继续；暂停中长按终止：震动+显示“已终止”，
+ *   拦截 60 秒、打断线程、释放虚拟屏；
  * - 卡住/掉线/超 190 秒冻结变暗；只读查询不显示、不拦截。
  */
 public final class ControlMarker {
@@ -48,7 +51,9 @@ public final class ControlMarker {
     private static Context app;
     private static WindowManager wm;
     private static MarkerView view;
-    private static volatile boolean pauseShown;
+    private static volatile boolean paused;
+    private static final java.util.Set<Thread> waiters =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<Thread>());
     private static WindowManager.LayoutParams params;
     private static int refCount;
     private static final ThreadLocal<Integer> LOCAL_COUNT = new ThreadLocal<Integer>();
@@ -63,9 +68,21 @@ public final class ControlMarker {
     /** 任务开始（执行线程调用）。用户刚中断过则抛异常拒绝新操控任务。 */
     public static void begin(Context ctx, String prompt) {
         if (isReadonly(prompt)) return;
+        // 真暂停闸门：暂停期间新操控动作在此等待，不执行；恢复后继续，
+        // 长按终止则抛异常拒绝。已在执行的单个动作不强行冻结。
+        if (paused) {
+            Thread self = Thread.currentThread();
+            waiters.add(self);
+            try {
+                while (paused && System.currentTimeMillis() >= blockUntil) {
+                    try { Thread.sleep(80); }
+                    catch (InterruptedException e) { /* 终止时靠 blockUntil 判定 */ }
+                }
+            } finally { waiters.remove(self); }
+        }
         long now = System.currentTimeMillis();
         if (now < blockUntil) {
-            throw new RuntimeException("用户已点标记中断操作，"
+            throw new RuntimeException("用户已长按标记终止操作，"
                     + Math.max(1, (blockUntil - now) / 1000) + " 秒内拒绝新操控任务");
         }
         synchronized (ControlMarker.class) {
@@ -97,7 +114,7 @@ public final class ControlMarker {
         MAIN.postDelayed(new Runnable() {
             public void run() {
                 synchronized (ControlMarker.class) {
-                    if (refCount == 0 && !interruptedFlash) hide();
+                    if (refCount == 0 && !interruptedFlash && !paused) hide();
                 }
             }
         }, 1200);
@@ -121,15 +138,20 @@ public final class ControlMarker {
         return false;
     }
 
-    /** 用户点标记中断：拦截 60 秒、打断线程、释放虚拟屏、红闪后消失。 */
+    /** 长按终止：拦截 60 秒、打断执行/等待线程、释放虚拟屏、显示已终止后消失。 */
     private static void interrupt() {
         blockUntil = System.currentTimeMillis() + BLOCK_MS;
         synchronized (ControlMarker.class) { refCount = 0; }
         interruptedFlash = true;
-        pauseShown = false;
+        paused = false;
         Thread t = execThread;
         if (t != null) {
             try { t.interrupt(); } catch (Throwable ignored) {}
+        }
+        synchronized (waiters) {
+            for (Thread w : waiters) {
+                try { w.interrupt(); } catch (Throwable ignored) {}
+            }
         }
         final Context ctx = app;
         new Thread(new Runnable() {
@@ -138,10 +160,10 @@ public final class ControlMarker {
                 catch (Throwable ignored) {}
             }
         }, "marker-interrupt").start();
-        Log.i(TAG, "用户点标记中断，拦截新任务 60 秒");
+        Log.i(TAG, "用户长按标记终止，拦截新任务 60 秒");
         if (view != null) view.refreshState();
         if (ctx != null) {
-            Toast.makeText(ctx, "已中断智能体操作", Toast.LENGTH_SHORT).show();
+            Toast.makeText(ctx, "已终止", Toast.LENGTH_SHORT).show();
         }
         MAIN.postDelayed(new Runnable() {
             public void run() {
@@ -154,6 +176,7 @@ public final class ControlMarker {
     }
 
     private static boolean alive() {
+        if (paused) return true;
         if (refCount <= 0) return false;
         Thread t = execThread;
         if (t != null && !t.isAlive()) return false;
@@ -185,14 +208,14 @@ public final class ControlMarker {
                         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                                 | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                         android.graphics.PixelFormat.TRANSLUCENT);
-                params.gravity = Gravity.TOP | Gravity.END;
-                params.x = dp(8);
+                params.gravity = Gravity.TOP | Gravity.START;
+                int sw = app.getResources().getDisplayMetrics().widthPixels;
+                params.x = Math.max(dp(8), sw - dp(56) - dp(8));
                 params.y = dp(36);
-                view.setContentDescription("智能体正在操控，双击暂停，再点击终止");
+                view.setContentDescription("智能体正在操控，双击暂停，暂停时单击恢复、长按终止");
                 wm.addView(view, params);
             }
             view.setVisibility(View.VISIBLE);
-            pauseShown = false;
             view.refreshState();
             startAnim();
         } catch (Throwable e) {
@@ -202,7 +225,7 @@ public final class ControlMarker {
 
     private static void hide() {
         try {
-            pauseShown = false;
+            if (paused) return;
             if (view != null) {
                 view.setVisibility(View.GONE);
                 view.web.onPause();
@@ -235,6 +258,18 @@ public final class ControlMarker {
         private long lastTapAt;
         private boolean dragged;
         private boolean webRunning;
+        private boolean longPressed;
+        private final Runnable longPressRun = new Runnable() {
+            public void run() {
+                if (dragged || !paused) return;
+                longPressed = true;
+                lastTapAt = 0;
+                try { performHapticFeedback(HapticFeedbackConstants.LONG_PRESS); }
+                catch (Throwable ignored) {}
+                interrupt();
+                refreshState();
+            }
+        };
 
         MarkerView(Context ctx) {
             super(ctx);
@@ -274,7 +309,7 @@ public final class ControlMarker {
 
         void refreshState() {
             boolean live = alive() && !interruptedFlash;
-            boolean shouldRun = live && !pauseShown
+            boolean shouldRun = live && !paused
                     && getVisibility() == View.VISIBLE;
             if (shouldRun && !webRunning) {
                 web.onResume();
@@ -283,7 +318,9 @@ public final class ControlMarker {
                 web.onPause();
                 webRunning = false;
             }
-            pauseLabel.setVisibility(pauseShown ? View.VISIBLE : View.GONE);
+            pauseLabel.setText(interruptedFlash ? "已终止" : "暂停");
+            pauseLabel.setVisibility((paused || interruptedFlash)
+                    ? View.VISIBLE : View.GONE);
             setAlpha(interruptedFlash ? 0.35f : (live ? 1f : 0.45f));
         }
 
@@ -292,42 +329,70 @@ public final class ControlMarker {
         }
 
         @Override public boolean onTouchEvent(MotionEvent e) {
+            int sw = getResources().getDisplayMetrics().widthPixels;
+            int sh = getResources().getDisplayMetrics().heightPixels;
             switch (e.getAction()) {
                 case MotionEvent.ACTION_DOWN:
                     downX = e.getRawX(); downY = e.getRawY();
                     startX = params.x; startY = params.y;
                     downAt = System.currentTimeMillis();
                     dragged = false;
+                    longPressed = false;
+                    MAIN.removeCallbacks(longPressRun);
+                    MAIN.postDelayed(longPressRun, 600);
                     return true;
                 case MotionEvent.ACTION_MOVE: {
                     float dx = e.getRawX() - downX;
                     float dy = e.getRawY() - downY;
-                    if (Math.abs(dx) > dp(10) || Math.abs(dy) > dp(10)) {
+                    if (Math.abs(dx) > dp(4) || Math.abs(dy) > dp(4)) {
+                        if (!dragged) MAIN.removeCallbacks(longPressRun);
                         dragged = true;
-                        params.x = Math.max(0, startX - Math.round(dx));
-                        params.y = Math.max(0, startY + Math.round(dy));
+                    }
+                    if (dragged) {
+                        // 跟手：每次移动都更新，钳制在屏幕内，不跳
+                        params.x = Math.max(0, Math.min(sw - dp(56),
+                                startX + Math.round(dx)));
+                        params.y = Math.max(0, Math.min(sh - dp(56),
+                                startY + Math.round(dy)));
                         try { wm.updateViewLayout(this, params); }
                         catch (Throwable ignored) {}
                     }
                     return true;
                 }
-                case MotionEvent.ACTION_UP: {
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL: {
+                    MAIN.removeCallbacks(longPressRun);
                     long now = System.currentTimeMillis();
-                    if (!dragged && now - downAt < 500) {
-                        if (pauseShown) {
-                            interrupt();
-                        } else if (now - lastTapAt < 350) {
+                    if (dragged) {
+                        // 松手贴边：贴最近的左右边，y 不动
+                        int center = params.x + dp(28);
+                        params.x = center < sw / 2 ? dp(8) : sw - dp(56) - dp(8);
+                        try { wm.updateViewLayout(this, params); }
+                        catch (Throwable ignored) {}
+                        lastTapAt = 0;
+                    } else if (!longPressed
+                            && e.getAction() == MotionEvent.ACTION_UP
+                            && now - downAt < 500) {
+                        if (paused) {
+                            // 暂停中单击恢复继续
                             lastTapAt = 0;
-                            pauseShown = true;
+                            paused = false;
+                            Log.i(TAG, "暂停中单击恢复");
                             refreshState();
                             MAIN.postDelayed(new Runnable() {
                                 public void run() {
-                                    if (pauseShown && !interruptedFlash) {
-                                        pauseShown = false;
-                                        refreshState();
+                                    synchronized (ControlMarker.class) {
+                                        if (refCount == 0 && !paused
+                                                && !interruptedFlash) hide();
                                     }
                                 }
-                            }, 3000);
+                            }, 1200);
+                        } else if (now - lastTapAt < 350) {
+                            // 运行中双击真暂停；单击不触发
+                            lastTapAt = 0;
+                            paused = true;
+                            Log.i(TAG, "双击暂停");
+                            refreshState();
                         } else {
                             lastTapAt = now;
                         }

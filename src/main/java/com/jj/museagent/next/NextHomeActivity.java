@@ -1606,38 +1606,26 @@ public class NextHomeActivity extends Activity {
                         new Class<?>[]{Context.class, String.class}, new Object[]{this, name}));
         script.setSingleLine(false);
         script.setMinLines(4);
-        // 删除在修改界面里（JJ 2027-01-01）：点删除标记，再点保存整体删除
-        final boolean[] pendingDelete = {false};
-        final Button delBtn = btn();
-        delBtn.setText("删除此插件");
-        delBtn.setTextColor(BAD);
-        delBtn.setBackground(rounded(0xFFFDECEC, 14));
-        LinearLayout.LayoutParams delLp = matchWrap();
-        delLp.topMargin = dp(12);
-        delLp.bottomMargin = dp(4);
-        delBtn.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) {
-                pendingDelete[0] = !pendingDelete[0];
-                delBtn.setText(pendingDelete[0]
-                        ? "已标记删除，点保存后整体删除（再点取消）" : "删除此插件");
-                delBtn.setTextColor(pendingDelete[0] ? Color.WHITE : BAD);
-                delBtn.setBackground(rounded(pendingDelete[0] ? BAD : 0xFFFDECEC, 14));
-            }
-        });
-        box.addView(delBtn, delLp);
         box.setBackground(rounded(Color.WHITE, 14));
         AlertDialog dlg = new AlertDialog.Builder(this)
                 .setTitle("修改插件 " + name + " v" + o.optString("version"))
                 .setView(box)
+                // 左下角卸载（JJ 2027-01-01）：卸载后删除整个插件
+                .setNeutralButton("卸载", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        confirm("卸载插件 " + name + "？", "卸载后会删除整个插件。", "卸载",
+                                new Runnable() {
+                                    public void run() {
+                                        toast(strOld("PluginManager", "remove",
+                                                new Class<?>[]{Context.class, String.class},
+                                                new Object[]{NextHomeActivity.this, name}));
+                                        showTab(2);
+                                    }
+                                });
+                    }
+                })
                 .setPositiveButton("保存", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
-                        if (pendingDelete[0]) {
-                            toast(strOld("PluginManager", "remove",
-                                    new Class<?>[]{Context.class, String.class},
-                                    new Object[]{NextHomeActivity.this, name}));
-                            showTab(2);
-                            return;
-                        }
                         try {
                             JSONObject arg = new JSONObject().put("name", name)
                                     .put("title", title.getText().toString())
@@ -1657,6 +1645,8 @@ public class NextHomeActivity extends Activity {
         if (pos != null) pos.setTextColor(ACCENT);
         Button neg = dlg.getButton(DialogInterface.BUTTON_NEGATIVE);
         if (neg != null) neg.setTextColor(MUTED);
+        Button neu = dlg.getButton(DialogInterface.BUTTON_NEUTRAL);
+        if (neu != null) neu.setTextColor(BAD);
     }
 
     private EditText editField(LinearLayout parent, String hint, String value) {
