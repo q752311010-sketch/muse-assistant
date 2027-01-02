@@ -1,0 +1,50 @@
+name: Release v8.2.12
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/release-8212.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download signed packages and verify
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          curl -fL --retry 3 -o dist/muse-agent-8.2.12-core.apk "https://muse.ai/files/1516159871570847/1130941523328862/fgfhhcv7y0yfi6zibiphnahm/muse-agent-8.2.12-core.apk"
+          curl -fL --retry 3 -o dist/muse-browser-module-1.0.14.apk "https://github.com/q752311010-sketch/muse-assistant/releases/download/v8.2.11-browser1.0.14/muse-browser-module-1.0.14.apk"
+          echo "9f2f71d48363cf3e9d00c692d9321112  dist/muse-agent-8.2.12-core.apk" | md5sum -c -
+          echo "0d4592f403db6c72bd376ea08f8fe737  dist/muse-browser-module-1.0.14.apk" | md5sum -c -
+          echo "f9119c89588a38824f986bd2e6cad8f90cfdd6411ec02f041e1979f2f221544b  dist/muse-agent-8.2.12-core.apk" | sha256sum -c -
+          echo "75790afdb1f828b9dc317844786d1f3eedc18271bafbb930eb2a9dca1b31061a  dist/muse-browser-module-1.0.14.apk" | sha256sum -c -
+          ls -lh dist
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'EOF'
+          ## Muse 助手 8.2.12 / 浏览器模块 1.0.14
+
+          - 修复操控运行时图标闪烁没动画：短任务频繁开始/结束时图标不再反复变暗、消失，动画持续播放；图标图案（八卦浑天仪 HTML）正常铺满显示，不再是灰色实心圆。
+          - 手势不变：运行中双击暂停，暂停中单击恢复，暂停中长按终止，拖动松手贴边。
+          - 浏览器模块 1.0.14 翻译修复：整页原地翻译，不跳页。助手与浏览器核心分开下载，软件内检查更新同时查两者。
+
+          校验：
+          - muse-agent-8.2.12-core.apk MD5 `9f2f71d48363cf3e9d00c692d9321112` SHA256 `f9119c89588a38824f986bd2e6cad8f90cfdd6411ec02f041e1979f2f221544b`
+          - muse-browser-module-1.0.14.apk MD5 `0d4592f403db6c72bd376ea08f8fe737` SHA256 `75790afdb1f828b9dc317844786d1f3eedc18271bafbb930eb2a9dca1b31061a`
+          EOF
+          if gh release view v8.2.12 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload v8.2.12 --repo "$GITHUB_REPOSITORY" --clobber dist/muse-agent-8.2.12-core.apk dist/muse-browser-module-1.0.14.apk
+            gh release edit v8.2.12 --repo "$GITHUB_REPOSITORY" --title "Muse 助手 8.2.12 / 浏览器模块 1.0.14" --notes-file notes.md --draft=false
+          else
+            gh release create v8.2.12 --repo "$GITHUB_REPOSITORY" --title "Muse 助手 8.2.12 / 浏览器模块 1.0.14" --notes-file notes.md dist/muse-agent-8.2.12-core.apk dist/muse-browser-module-1.0.14.apk
+          fi
+          gh release view v8.2.12 --repo "$GITHUB_REPOSITORY" --json url,isDraft,assets
