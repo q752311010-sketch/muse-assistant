@@ -1,0 +1,52 @@
+name: Release browser 1.0.16
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/release-1016.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download parts, assemble and verify
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          curl -fL --retry 3 -o part-00 "https://muse.ai/files/1516159871570847/1746847736974754/u4ew2x7mlpcoual3s9ycrcdl/part-00"
+          curl -fL --retry 3 -o part-01 "https://muse.ai/files/1516159871570847/2790283474725091/ku4vkc2gsfjn5ju03egkru2y/part-01"
+          curl -fL --retry 3 -o part-02 "https://muse.ai/files/1516159871570847/2192589694978121/w2k72xn7w1ih8a3l6v2o9bgk/part-02"
+          cat part-00 part-01 part-02 > dist/muse-browser-module-1.0.16.apk
+          curl -fL --retry 3 -o dist/muse-agent-8.2.12-core.apk "https://github.com/q752311010-sketch/muse-assistant/releases/download/v8.2.12/muse-agent-8.2.12-core.apk"
+          echo "ec2be34544d37bcb8864ecf317339660  dist/muse-browser-module-1.0.16.apk" | md5sum -c -
+          echo "44888af116658c4ca501b2938512fcd31a502cf139bd23ca092e32974b38f7b3  dist/muse-browser-module-1.0.16.apk" | sha256sum -c -
+          echo "9f2f71d48363cf3e9d00c692d9321112  dist/muse-agent-8.2.12-core.apk" | md5sum -c -
+          ls -lh dist
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'EOF'
+          ## Muse 助手 8.2.12 / 浏览器模块 1.0.16
+
+          - 修复「桌面版网站」切换真生效：桌面身份加宽页面，抖音开放平台实测电脑版布局。
+          - 含 1.0.15 全部功能：标签页整理一键清空、全中文、中文错误页、网站数据全读、长按复制、广告弹窗拦截、本站控制、身份标识、脚本样式、删元素、源码控制台网络、整页 PDF 夜间、多线程下载、账号隔离、请求头代理。
+          - 助手仍为 8.2.12，浏览器核心与助手分开下载，软件内检查更新可更新浏览器模块。
+
+          校验：
+          - muse-browser-module-1.0.16.apk MD5 `ec2be34544d37bcb8864ecf317339660` SHA256 `44888af116658c4ca501b2938512fcd31a502cf139bd23ca092e32974b38f7b3`
+          - muse-agent-8.2.12-core.apk MD5 `9f2f71d48363cf3e9d00c692d9321112`
+          EOF
+          if gh release view v8.2.12-browser1.0.16 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload v8.2.12-browser1.0.16 --repo "$GITHUB_REPOSITORY" --clobber dist/muse-agent-8.2.12-core.apk dist/muse-browser-module-1.0.16.apk
+            gh release edit v8.2.12-browser1.0.16 --repo "$GITHUB_REPOSITORY" --title "Muse 助手 8.2.12 / 浏览器模块 1.0.16" --notes-file notes.md --draft=false
+          else
+            gh release create v8.2.12-browser1.0.16 --repo "$GITHUB_REPOSITORY" --title "Muse 助手 8.2.12 / 浏览器模块 1.0.16" --notes-file notes.md dist/muse-agent-8.2.12-core.apk dist/muse-browser-module-1.0.16.apk
+          fi
+          gh release view v8.2.12-browser1.0.16 --repo "$GITHUB_REPOSITORY" --json url,isDraft,assets
