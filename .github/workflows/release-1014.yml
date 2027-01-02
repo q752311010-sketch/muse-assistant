@@ -1,0 +1,52 @@
+name: Release browser 1.0.14
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/release-1014.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download parts, assemble and verify
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          curl -fL --retry 3 -o part-00 "https://muse.ai/files/1516159871570847/1011731658369634/3wor6grz19woxh3og5nodsde/part-00"
+          curl -fL --retry 3 -o part-01 "https://muse.ai/files/1516159871570847/1133217813081296/zidcz0d4mdns49hzvhofea54/part-01"
+          curl -fL --retry 3 -o part-02 "https://muse.ai/files/1516159871570847/1655180469256073/5yr6yjdgpi7inl0qam05ooz0/part-02"
+          cat part-00 part-01 part-02 > dist/muse-browser-module-1.0.14.apk
+          curl -fL --retry 3 -o dist/muse-agent-8.2.11-core.apk "https://github.com/q752311010-sketch/muse-assistant/releases/download/v8.2.11/muse-agent-8.2.11-core.apk"
+          echo "0d4592f403db6c72bd376ea08f8fe737  dist/muse-browser-module-1.0.14.apk" | md5sum -c -
+          echo "75790afdb1f828b9dc317844786d1f3eedc18271bafbb930eb2a9dca1b31061a  dist/muse-browser-module-1.0.14.apk" | sha256sum -c -
+          echo "363a476ad1a653fe983126da6b93a1dd  dist/muse-agent-8.2.11-core.apk" | md5sum -c -
+          ls -lh dist
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'EOF'
+          ## Muse 助手 8.2.11 / 浏览器模块 1.0.14
+
+          - 浏览器翻译修复：旧版跳谷歌翻译代理页卡住加载不完；1.0.14 改整页原地翻译，点菜单「翻译…」直接把当前页译成中文，再点一次恢复原文，不跳页。
+          - 翻译接口谷歌优先、MyMemory/微软兜底（手机网络实测谷歌接口连不上时自动换兜底）。
+          - 助手仍为 8.2.11，浏览器核心与助手分开下载，软件内检查更新可更新浏览器模块。
+
+          校验：
+          - muse-browser-module-1.0.14.apk MD5 `0d4592f403db6c72bd376ea08f8fe737` SHA256 `75790afdb1f828b9dc317844786d1f3eedc18271bafbb930eb2a9dca1b31061a`
+          - muse-agent-8.2.11-core.apk MD5 `363a476ad1a653fe983126da6b93a1dd`
+          EOF
+          if gh release view v8.2.11-browser1.0.14 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload v8.2.11-browser1.0.14 --repo "$GITHUB_REPOSITORY" --clobber dist/muse-agent-8.2.11-core.apk dist/muse-browser-module-1.0.14.apk
+            gh release edit v8.2.11-browser1.0.14 --repo "$GITHUB_REPOSITORY" --title "Muse 助手 8.2.11 / 浏览器模块 1.0.14" --notes-file notes.md --draft=false
+          else
+            gh release create v8.2.11-browser1.0.14 --repo "$GITHUB_REPOSITORY" --title "Muse 助手 8.2.11 / 浏览器模块 1.0.14" --notes-file notes.md dist/muse-agent-8.2.11-core.apk dist/muse-browser-module-1.0.14.apk
+          fi
+          gh release view v8.2.11-browser1.0.14 --repo "$GITHUB_REPOSITORY" --json url,isDraft,assets
