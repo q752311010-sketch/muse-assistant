@@ -1,0 +1,60 @@
+name: Release browser 1.0.15
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/release-1015.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download parts, assemble and verify
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          curl -fL --retry 3 -o part-00 "https://muse.ai/files/1516159871570847/2388354268584049/yk4xofxy1r5q7d5jt26u0tsy/part-00"
+          curl -fL --retry 3 -o part-01 "https://muse.ai/files/1516159871570847/41241239732157569/5m3neqyd052d5h6iadep1x7y/part-01"
+          curl -fL --retry 3 -o part-02 "https://muse.ai/files/1516159871570847/2123952698257630/kmvdqujmus68vyup58hm0gcw/part-02"
+          cat part-00 part-01 part-02 > dist/muse-browser-module-1.0.15.apk
+          curl -fL --retry 3 -o dist/muse-agent-8.2.12-core.apk "https://github.com/q752311010-sketch/muse-assistant/releases/download/v8.2.12/muse-agent-8.2.12-core.apk"
+          echo "de821b7d24e06d415f88a6452f85d92c  dist/muse-browser-module-1.0.15.apk" | md5sum -c -
+          echo "e4141f4181b0fd566581d2f1437ec186c97b340a7a0acc1d87198f0698a69f6a  dist/muse-browser-module-1.0.15.apk" | sha256sum -c -
+          echo "9f2f71d48363cf3e9d00c692d9321112  dist/muse-agent-8.2.12-core.apk" | md5sum -c -
+          ls -lh dist
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'EOF'
+          ## Muse 助手 8.2.12 / 浏览器模块 1.0.15
+
+          - 标签页改干净：每行标题一行截断加域名小字，网址解码显示，当前标签标记，每行可单独关闭。
+          - 新增「＋ 新标签页」和「一键清空」（关闭全部标签保留一个新页面，清空前确认）。
+          - 加载失败中文错误页：无法访问此网站、中文原因（连接超时/找不到地址/没网络等）、检查网络、重试和回到主页按钮。
+          - 界面全面中文：菜单、弹窗、提示不留英文残留。
+          - 网站数据全读：Cookie 含 HttpOnly + 本地存储登录令牌，查看/复制/导入，大小真实显示。
+          - 长按复制链接/图片/视频，嗅探下载，广告/弹窗/跳外部应用拦截。
+          - 本站控制（脚本/图片/定位/摄像头/麦克风/通知），自定义身份标识。
+          - 本站脚本/样式，删元素/改文字，源码/控制台/网络请求。
+          - 整页保存 PDF、保存网页、夜间模式，多线程下载断点续传。
+          - 账号隔离多账号/真无痕，请求头/本站代理。
+          - 助手仍为 8.2.12，浏览器核心与助手分开下载，软件内检查更新可更新浏览器模块。
+
+          校验：
+          - muse-browser-module-1.0.15.apk MD5 `de821b7d24e06d415f88a6452f85d92c` SHA256 `e4141f4181b0fd566581d2f1437ec186c97b340a7a0acc1d87198f0698a69f6a`
+          - muse-agent-8.2.12-core.apk MD5 `9f2f71d48363cf3e9d00c692d9321112`
+          EOF
+          if gh release view v8.2.12-browser1.0.15 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload v8.2.12-browser1.0.15 --repo "$GITHUB_REPOSITORY" --clobber dist/muse-agent-8.2.12-core.apk dist/muse-browser-module-1.0.15.apk
+            gh release edit v8.2.12-browser1.0.15 --repo "$GITHUB_REPOSITORY" --title "Muse 助手 8.2.12 / 浏览器模块 1.0.15" --notes-file notes.md --draft=false
+          else
+            gh release create v8.2.12-browser1.0.15 --repo "$GITHUB_REPOSITORY" --title "Muse 助手 8.2.12 / 浏览器模块 1.0.15" --notes-file notes.md dist/muse-agent-8.2.12-core.apk dist/muse-browser-module-1.0.15.apk
+          fi
+          gh release view v8.2.12-browser1.0.15 --repo "$GITHUB_REPOSITORY" --json url,isDraft,assets
